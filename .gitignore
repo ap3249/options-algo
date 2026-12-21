@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+bot/live_log_*.txt
+bot/live_trades_*.csv
+bot/instruments_*.json.gz
+.env
+
+.venv/
+.env
+instruments_*.json.gz
+live_log_*.txt
+live_trades_*.csv

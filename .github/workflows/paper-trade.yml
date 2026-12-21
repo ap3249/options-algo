@@ -1,0 +1,50 @@
+name: paper-trade
+
+on:
+  schedule:
+    # 04:05 UTC = 09:35 IST, Monday to Friday. GitHub may start scheduled runs a few minutes late.
+    # The bot stops itself at 15:15 IST (or after 345 minutes), inside GitHub's 6-hour job limit.
+    - cron: "5 4 * * 1-5"
+  workflow_dispatch:   # the "Run workflow" button
+
+# Never run two trading jobs at once.
+concurrency:
+  group: paper-trade
+  cancel-in-progress: false
+
+jobs:
+  trade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: bot/requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r bot/requirements.txt
+
+      - name: Run live paper trading
+        working-directory: bot
+        env:
+          UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          GITHUB_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          PYTHONUNBUFFERED: "1"
+        run: python options_live.py
+
+      - name: Keep the log files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-${{ github.run_id }}
+          path: |
+            bot/live_log_*.txt
+            bot/live_trades_*.csv
+          if-no-files-found: ignore
+          retention-days: 30

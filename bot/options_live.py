@@ -1,0 +1,927 @@
+#!/usr/bin/env python3
+"""
+Live PAPER trading (forward test) of the options strategy on Upstox market data.
+
+*** NO REAL ORDERS are ever placed. This script only READS market data. ***
+
+Strategy rules (all in this one file):
+  * runs only during market hours, squares off at 15:15, stops for the day at +10% / -8%
+  * India VIX band + average 5-minute bar range must be neither too low nor too high
+  * trend from today's 5-minute candles: uptrend -> dip + light consolidation -> CE,
+    downtrend -> bounce + light consolidation -> PE 
+  * instruments: Nifty (NSE) and, optionally, Sensex (BSE) weekly options
+  * option premium >= 50, not too far OTM, real option volume + bid/ask spread filters
+  * +2% take profit / -2.75% stop loss on the option premium
+  * all P&L is net of brokerage, STT, exchange fees, GST, stamp duty
+
+Fills are simulated on the real order book: BUY at best ask, SELL at best bid.
+
+Environment variables
+---------------------
+  UPSTOX_ACCESS_TOKEN    required. An Upstox "Analytics Token" (read-only, valid 1 year) is enough.
+  SUPABASE_URL           optional. Project URL, e.g. https://abcd.supabase.co
+  SUPABASE_SERVICE_KEY   optional. The service_role key. Keep it secret: never put it in the UI.
+  GITHUB_RUN_URL         optional. Stored with the run so the dashboard can link to the log.
+Without the Supabase variables the script still works and only writes local log / CSV files.
+
+Usage
+-----
+  python options_live.py --check     smoke test: keys, lot size, expiry, candles, Supabase
+  python options_live.py             live paper run (normally started by GitHub Actions)
+
+Daily limits
+------------
++10% / -8% of the day's starting capital are the OFFICIAL limits. When one is hit the official
+P&L is frozen. By default the script keeps taking paper trades afterwards and marks them
+"after_limit", so you can see what would have happened. Use --no-continue to stop instead.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import gzip
+import json
+import os
+import sys
+import time
+import traceback
+from dataclasses import asdict, dataclass, fields, replace
+from datetime import date, datetime, time as dtime, timedelta
+from urllib.parse import quote
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+import requests
+
+
+IST = ZoneInfo("Asia/Kolkata")
+BASE = "https://api.upstox.com"
+INSTR_URLS = {
+    "NSE": "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz",
+    "BSE": "https://assets.upstox.com/market-quote/instruments/exchange/BSE.json.gz",
+}
+VIX_FALLBACK = "NSE_INDEX|India VIX"
+# underlying -> where its spot index and options live in the Upstox instrument files.
+# The fallback keys are guesses used only if the name is not found - run --check to confirm.
+LIVE_INDEX = {
+    "NIFTY": {"exch": "NSE", "fo": "NSE_FO", "idx_seg": "NSE_INDEX", "idx_name": "nifty 50",
+              "fallback": "NSE_INDEX|Nifty 50"},
+    "SENSEX": {"exch": "BSE", "fo": "BSE_FO", "idx_seg": "BSE_INDEX", "idx_name": "sensex",
+               "fallback": "BSE_INDEX|SENSEX"},
+}
+DEFAULT_SYMBOLS = ["NIFTY"]
+BAR = timedelta(minutes=5)
+
+
+@dataclass
+class LiveOpts:
+    min_opt_volume: int = 1000      # option volume traded today (quantity)
+    max_spread_pct: float = 1.0     # (ask-bid)/ask; with a 2% target a wide spread kills the edge
+    poll_sec: float = 5.0           # how often an open position is checked
+    bar_grace_sec: int = 8          # wait after the 5-min boundary so the candle is published
+    max_runtime_min: int = 345      # GitHub jobs are killed at 6h; stop cleanly before that
+
+
+# --------------------------------------------------------------------------- strategy rules
+@dataclass
+class Config:
+    capital: float = 100_000.0
+    daily_target_pct: float = 10.0
+    daily_max_loss_pct: float = 8.0
+    alloc_pct: float = 100.0            # share of equity usable for one position
+    max_trades_per_day: int = 8
+    continue_after_limit: bool = True   # keep paper trading after +10% / -8% (marked after_limit)
+    max_shadow_trades: int = 20         # cap for those after-limit trades
+    cooldown_bars: int = 12             # bars to wait before re-entering the same stock
+
+    # market hours (times refer to BAR END)
+    entry_start: dtime = dtime(10, 15)  # first 30-60 min are noisy; setup also needs ~1.5h of bars
+    entry_end: dtime = dtime(14, 30)
+    squareoff: dtime = dtime(15, 15)
+
+    # volatility filter (India VIX of the previous close)
+    vix_min: float = 12.0
+    vix_max: float = 22.0
+    iv_mult: float = 1.0                # index IV ~ India VIX
+    risk_free: float = 0.065
+    min_dte: int = 1                    # on expiry day (0 days left) use next week's expiry
+
+    # intraday volatility filter: average 5-minute bar range (high-low as % of close)
+    bar_range_min_pct: float = 0.03     # below this the market is too quiet
+    bar_range_max_pct: float = 0.12     # above this the market is too wild
+
+    # option selection
+    min_premium: float = 50.0
+    max_otm_steps: int = 2
+
+    # exits (percent of option premium)
+    tp_pct: float = 2.0
+    sl_pct: float = 2.75                # between your 2.5% and 3%
+    slippage_pct: float = 0.25          # applied on every fill
+
+    # setup
+    trend_bars: int = 12                # 12 x 5 min = 1 hour of candles used to find the leg
+    consol_bars: int = 6                # 6 x 5 min = 30 min light consolidation
+    leg_min_pct: float = 0.30           # the up/down leg must be at least this big
+    max_retrace: float = 0.65           # pullback may retrace at most 65% of the leg (trend intact)
+    min_pullback_pct: float = 0.05      # and must be a real dip / bounce, not a straight line
+    consol_min_range_pct: float = 0.05  # consolidation range must be tight, but not dead
+    consol_max_range_pct: float = 0.30
+    zone_low: float = 0.05              # buy between 5% and 30% of the range (low, not lowest)
+    zone_high: float = 0.30
+
+    # charges (VERIFY current rates; these are typical discount-broker option rates)
+    brokerage_per_order: float = 20.0
+    stt_sell_pct: float = 0.15
+    txn_pct: float = 0.03503
+    sebi_pct: float = 0.0001
+    stamp_buy_pct: float = 0.003
+    gst_pct: float = 18.0
+
+
+def tick(p: float) -> float:
+    return round(round(p / 0.05) * 0.05, 2)
+
+
+def charges(cfg: Config, buy_val: float, sell_val: float) -> float:
+    brokerage = 2 * cfg.brokerage_per_order
+    stt = cfg.stt_sell_pct / 100 * sell_val
+    txn = cfg.txn_pct / 100 * (buy_val + sell_val)
+    sebi = cfg.sebi_pct / 100 * (buy_val + sell_val)
+    stamp = cfg.stamp_buy_pct / 100 * buy_val
+    gst = cfg.gst_pct / 100 * (brokerage + txn + sebi)
+    return brokerage + stt + txn + sebi + stamp + gst
+
+
+def detect_setup(cfg: Config, bars: pd.DataFrame):
+    """`bars` = today's completed 5-minute bars, last row = the bar that just closed.
+
+    Returns ((side, leg_pct), None) for a valid setup, else (None, reason).
+      CE: up-leg -> pullback -> light consolidation with the trend still intact,
+          price in the LOW part of the consolidation range.
+      PE: down-leg -> bounce -> light consolidation, price in the HIGH part of the range.
+    Volatility gate: the average 5-minute bar range must be neither too low nor too high.
+    The same function is used by the live script, so both behave identically.
+    """
+    need = cfg.trend_bars + cfg.consol_bars
+    if len(bars) < need:
+        return None, "not_enough_bars"
+    win = bars.tail(need)
+    avg_rng = float(((win["high"] - win["low"]) / win["close"] * 100).mean())
+    if avg_rng < cfg.bar_range_min_pct:
+        return None, "too_quiet"
+    if avg_rng > cfg.bar_range_max_pct:
+        return None, "too_volatile"
+
+    cons = bars.iloc[-cfg.consol_bars:]
+    lead = bars.iloc[-need:-cfg.consol_bars]
+    c_hi, c_lo = float(cons["high"].max()), float(cons["low"].min())
+    if c_lo <= 0 or c_hi <= c_lo:
+        return None, "consolidation_range"
+    if not (cfg.consol_min_range_pct <= (c_hi - c_lo) / c_lo * 100 <= cfg.consol_max_range_pct):
+        return None, "consolidation_range"
+
+    lo_i, hi_i = int(lead["low"].values.argmin()), int(lead["high"].values.argmax())
+    L, H = float(lead["low"].iloc[lo_i]), float(lead["high"].iloc[hi_i])
+    leg_pct = (H - L) / L * 100
+    if lo_i == hi_i or leg_pct < cfg.leg_min_pct:
+        return None, "no_trend_leg"
+
+    mid = float(cons["close"].mean())
+    pos = (float(cons["close"].iloc[-1]) - c_lo) / (c_hi - c_lo)   # 0 = range bottom, 1 = top
+    if lo_i < hi_i:                                                # uptrend
+        pullback_pct = (H - mid) / H * 100
+        retrace = (H - mid) / (H - L)
+        if c_lo <= L or retrace > cfg.max_retrace or pullback_pct < cfg.min_pullback_pct:
+            return None, "no_pullback_or_trend_broken"
+        if not (cfg.zone_low <= pos <= cfg.zone_high):
+            return None, "price_not_in_zone"
+        return ("CE", leg_pct), None
+    bounce_pct = (mid - L) / L * 100                               # downtrend
+    retrace = (mid - L) / (H - L)
+    if c_hi >= H or retrace > cfg.max_retrace or bounce_pct < cfg.min_pullback_pct:
+        return None, "no_pullback_or_trend_broken"
+    if not (1 - cfg.zone_high <= pos <= 1 - cfg.zone_low):
+        return None, "price_not_in_zone"
+    return ("PE", leg_pct), None
+
+
+# --------------------------------------------------------------------------- Upstox client
+class UpstoxClient:
+    def __init__(self, token: str):
+        self.s = requests.Session()
+        self.s.headers.update({"Accept": "application/json", "Authorization": f"Bearer {token}"})
+
+    def _get(self, path: str, params: dict | None = None, tries: int = 3) -> dict:
+        last: Exception | None = None
+        for i in range(tries):
+            try:
+                r = self.s.get(BASE + path, params=params, timeout=10)
+            except requests.RequestException as e:
+                last = e
+                time.sleep(1 + i)
+                continue
+            if r.status_code == 401:
+                sys.exit("Upstox returned 401: access token missing or expired "
+                         "(tokens expire at 03:30 AM daily). Generate a new one.")
+            if r.status_code == 429:
+                time.sleep(1 + i)
+                continue
+            if r.ok:
+                return r.json()
+            last = RuntimeError(f"HTTP {r.status_code}: {r.text[:200]}")
+            time.sleep(0.5)
+        raise last if last else RuntimeError("request failed")
+
+    def quotes(self, keys: list[str]) -> dict:
+        """Full market quotes, re-keyed by instrument key (e.g. 'NSE_FO|12345')."""
+        data = self._get("/v3/market-quote/quotes", {"instrument_key": ",".join(keys)}).get("data", {})
+        return {v.get("instrument_token", k): v for k, v in data.items()}
+
+    @staticmethod
+    def _candles_to_df(candles: list) -> pd.DataFrame:
+        if not candles:
+            return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
+        df = pd.DataFrame(candles).iloc[:, :6]
+        df.columns = ["ts", "open", "high", "low", "close", "volume"]
+        df["ts"] = pd.to_datetime(df["ts"], utc=True).dt.tz_convert("Asia/Kolkata").dt.tz_localize(None)
+        return df.set_index("ts").sort_index()
+
+    def intraday(self, key: str) -> pd.DataFrame:
+        path = f"/v3/historical-candle/intraday/{quote(key, safe='')}/minutes/5"
+        return self._candles_to_df(self._get(path).get("data", {}).get("candles", []))
+
+    def daily(self, key: str, to_date: date, from_date: date) -> pd.DataFrame:
+        path = f"/v3/historical-candle/{quote(key, safe='')}/days/1/{to_date:%Y-%m-%d}/{from_date:%Y-%m-%d}"
+        df = self._candles_to_df(self._get(path).get("data", {}).get("candles", []))
+        df.index = df.index.normalize()
+        return df
+
+
+# --------------------------------------------------------------------------- instruments
+def _expiry_date(x) -> date:
+    if isinstance(x, (int, float)):
+        return datetime.fromtimestamp(x / 1000, IST).date()
+    return pd.to_datetime(x).date()
+
+
+def _load_instrument_file(exch: str, cache_dir: str) -> list:
+    path = os.path.join(cache_dir, f"instruments_{exch}_{datetime.now(IST):%Y%m%d}.json.gz")
+    if not os.path.exists(path):
+        r = requests.get(INSTR_URLS[exch], timeout=120)
+        r.raise_for_status()
+        with open(path, "wb") as f:
+            f.write(r.content)
+    with gzip.open(path, "rt", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def load_instruments(symbols: list[str], cache_dir: str = ".") -> dict:
+    want_fo = {(LIVE_INDEX[s]["fo"], s): s for s in symbols}
+    want_idx = {(LIVE_INDEX[s]["idx_seg"], LIVE_INDEX[s]["idx_name"]): s for s in symbols}
+    ins = {"spot": {}, "vix": VIX_FALLBACK, "opts": {s: {"CE": [], "PE": []} for s in symbols}}
+    for exch in sorted({LIVE_INDEX[s]["exch"] for s in symbols} | {"NSE"}):   # NSE: India VIX
+        for r in _load_instrument_file(exch, cache_dir):
+            seg, typ = r.get("segment"), r.get("instrument_type")
+            if seg in ("NSE_INDEX", "BSE_INDEX"):
+                name = str(r.get("name") or r.get("trading_symbol") or "").strip().lower()
+                if seg == "NSE_INDEX" and name == "india vix":
+                    ins["vix"] = r["instrument_key"]
+                if (seg, name) in want_idx:
+                    ins["spot"][want_idx[(seg, name)]] = r["instrument_key"]
+            elif typ in ("CE", "PE") and (seg, r.get("underlying_symbol")) in want_fo:
+                ins["opts"][r["underlying_symbol"]][typ].append({
+                    "key": r["instrument_key"], "strike": float(r["strike_price"]),
+                    "expiry": _expiry_date(r["expiry"]), "lot": int(r["lot_size"]),
+                })
+    for s in symbols:
+        ins["spot"].setdefault(s, LIVE_INDEX[s]["fallback"])
+    return ins
+
+
+# --------------------------------------------------------------------------- Supabase (optional)
+class NullStore:
+    """Used when SUPABASE_URL / SUPABASE_SERVICE_KEY are not set (local runs)."""
+    enabled = False
+
+    def get_settings(self): return {}
+    def start_run(self, day, params, run_url): return None
+    def update_run(self, run_id, body): pass
+    def insert(self, table, rows, on_conflict=None): pass
+    def upsert(self, table, row, on_conflict): pass
+    def trades_for(self, day): return []
+
+
+class Store:
+    """Tiny Supabase (PostgREST) client. It never raises: a database problem must not stop the bot."""
+    enabled = True
+
+    def __init__(self, url: str, key: str):
+        self.base = url.rstrip("/") + "/rest/v1"
+        self.h = {"apikey": key, "Content-Type": "application/json"}
+        if key.count(".") == 2:                       # legacy JWT-style key; new sb_secret_ keys use apikey only
+            self.h["Authorization"] = f"Bearer {key}"
+
+    def _req(self, method, table, params=None, body=None, prefer=None):
+        headers = dict(self.h)
+        if prefer:
+            headers["Prefer"] = prefer
+        try:
+            r = requests.request(method, f"{self.base}/{table}", headers=headers, params=params,
+                                 json=body, timeout=10)
+            if not r.ok:
+                print(f"[supabase] {method} {table} -> HTTP {r.status_code}: {r.text[:200]}", flush=True)
+                return None
+            return r.json() if r.text else []
+        except Exception as e:                                   # network, JSON, anything
+            print(f"[supabase] {method} {table} failed: {e}", flush=True)
+            return None
+
+    def get_settings(self) -> dict:
+        rows = self._req("GET", "settings", {"id": "eq.1", "select": "data"})
+        return (rows[0].get("data") if rows else None) or {}
+
+    def start_run(self, day, params, run_url):
+        rows = self._req("POST", "runs", body={"trade_date": day.isoformat(), "status": "running",
+                                               "params": params, "github_run_url": run_url},
+                         prefer="return=representation")
+        return rows[0]["id"] if rows else None
+
+    def update_run(self, run_id, body):
+        if run_id is not None:
+            self._req("PATCH", "runs", {"id": f"eq.{run_id}"}, body, "return=minimal")
+
+    def insert(self, table, rows, on_conflict=None):
+        if not rows:
+            return
+        prefer = "return=minimal" + (",resolution=ignore-duplicates" if on_conflict else "")
+        self._req("POST", table, {"on_conflict": on_conflict} if on_conflict else None, rows, prefer)
+
+    def upsert(self, table, row, on_conflict):
+        self._req("POST", table, {"on_conflict": on_conflict}, row, "resolution=merge-duplicates,return=minimal")
+
+    def trades_for(self, day) -> list:
+        rows = self._req("GET", "trades", {"trade_date": f"eq.{day.isoformat()}", "select": "*",
+                                           "order": "entry_ts.asc"})
+        return rows or []
+
+
+def _coerce(cur, v):
+    if isinstance(cur, bool):
+        return v if isinstance(v, bool) else str(v).strip().lower() in ("1", "true", "yes", "on")
+    return type(cur)(v)
+
+
+def apply_settings(cfg: Config, opts: LiveOpts, s: dict):
+    """Overlay the numbers saved from the dashboard (settings table) on the defaults."""
+    applied = {}
+    cfg_names = {f.name for f in fields(Config)}
+    opt_names = {f.name for f in fields(LiveOpts)}
+    for k, v in (s or {}).items():
+        if k in ("enabled", "symbols") or v is None or v == "":
+            continue
+        try:
+            if k in ("entry_start", "entry_end", "squareoff"):
+                hh, mm = str(v).split(":")
+                cfg = replace(cfg, **{k: dtime(int(hh), int(mm))})
+            elif k in cfg_names:
+                cfg = replace(cfg, **{k: _coerce(getattr(cfg, k), v)})
+            elif k in opt_names:
+                opts = replace(opts, **{k: _coerce(getattr(opts, k), v)})
+            else:
+                continue
+            applied[k] = v
+        except Exception as e:
+            print(f"[settings] ignoring {k}={v!r}: {e}", flush=True)
+    return cfg, opts, applied
+
+
+# --------------------------------------------------------------------------- engine
+def best_price(q: dict, side: str) -> float:
+    lv = (q.get("depth") or {}).get(side) or []
+    return float(lv[0]["price"]) if lv and lv[0].get("price") else 0.0
+
+
+class LiveEngine:
+    def __init__(self, cfg: Config, opts: LiveOpts, client, ins: dict, symbols: list[str],
+                 out_dir: str = ".", store=None, run_id=None):
+        self.cfg, self.o, self.c, self.ins, self.symbols = cfg, opts, client, ins, symbols
+        self.store = store or NullStore()
+        self.run_id = run_id
+        self.equity = cfg.capital
+        self.pos: dict | None = None
+        self.trades: list[dict] = []
+        self.realized = 0.0             # OFFICIAL P&L: frozen once the daily limit is hit
+        self.shadow_realized = 0.0      # P&L of trades taken after the limit (record only)
+        self.halted = False
+        self.limit_hit = False
+        self.finished = False
+        self.status = "NORMAL"
+        self.cooldown: dict[str, datetime] = {}
+        self.ntr = 0                    # official trades
+        self.nshadow = 0                # after-limit trades
+        self.skips: dict[str, int] = {}
+        self.events: list[dict] = []
+        self.last_flush = 0.0
+        self.last_status = 0.0
+        self.last_vix = None
+        self.last_scan = ""
+        d = datetime.now(IST).strftime("%Y-%m-%d")
+        self.log_path = os.path.join(out_dir, f"live_log_{d}.txt")
+        self.trades_path = os.path.join(out_dir, f"live_trades_{d}.csv")
+
+    # ---- helpers
+    def log(self, msg: str, now: datetime | None = None, kind: str = "info"):
+        now = now or datetime.now(IST)
+        line = f"[{now:%H:%M:%S}] {msg}"
+        print(line, flush=True)
+        with open(self.log_path, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+        self.events.append({"run_id": self.run_id, "ts": now.isoformat(), "kind": kind, "message": msg})
+
+    def skip(self, why: str):
+        self.skips[why] = self.skips.get(why, 0) + 1
+
+    def flush(self, force: bool = False):
+        """Send buffered log lines to Supabase (batched, so the bot stays fast)."""
+        if not self.store.enabled:
+            self.events.clear()
+            return
+        if self.events and (force or time.time() - self.last_flush > 20):
+            batch, self.events = self.events, []
+            self.store.insert("events", batch)
+            self.last_flush = time.time()
+
+    def push_status(self, now: datetime, force: bool = False):
+        """One-row 'live status' the dashboard polls."""
+        if not self.store.enabled or not hasattr(self, "day"):
+            return
+        if not force and time.time() - self.last_status < 30:
+            return
+        self.last_status = time.time()
+        if self.finished:
+            state = "done"
+        elif self.pos is not None:
+            state = "in_trade"
+        elif self.halted:
+            state = "stopped_for_day"
+        elif self.limit_hit:
+            state = "after_limit"
+        else:
+            state = "scanning"
+        pos = None
+        if self.pos:
+            p = self.pos
+            pos = {"symbol": p["sym"], "side": p["side"], "strike": p["strike"], "expiry": p["expiry"].isoformat(),
+                   "lots": p["lots"], "qty": p["qty"], "entry": p["entry_fill"], "tp": round(p["tp"], 2),
+                   "sl": round(p["sl"], 2), "entry_ts": p["entry_time"].isoformat(), "phase": p["phase"],
+                   "last_bid": p.get("last_bid"), "unrealized": p.get("unrealized")}
+        self.store.upsert("live_status", {
+            "id": 1, "updated_at": now.isoformat(), "run_id": self.run_id, "trade_date": self.day.isoformat(),
+            "state": state, "limit_status": self.status, "equity": round(self.equity, 2),
+            "official_pnl": round(self.realized, 2), "after_limit_pnl": round(self.shadow_realized, 2),
+            "official_trades": self.ntr, "after_limit_trades": self.nshadow, "vix": self.last_vix,
+            "last_scan": self.last_scan, "position": pos}, "id")
+
+    def finish_run(self, status: str):
+        self.store.update_run(self.run_id, {"status": status, "finished_at": datetime.now(IST).isoformat()})
+
+    # ---- start of day
+    def init_day(self, now: datetime):
+        self.day = now.date()
+        self.day_start = self.equity
+        self.target_amt = self.day_start * self.cfg.daily_target_pct / 100
+        self.loss_amt = self.day_start * self.cfg.daily_max_loss_pct / 100
+        self.log(f"Day init: capital {self.day_start:,.0f} | target +{self.target_amt:,.0f} | "
+                 f"max loss -{self.loss_amt:,.0f} | trading {', '.join(self.symbols)}")
+
+    def restore(self, now: datetime):
+        """If the job was restarted mid-day, rebuild today's totals from the saved trades."""
+        rows = self.store.trades_for(self.day)
+        if not rows:
+            return
+        for r in rows:
+            net, phase = float(r["net_pnl"]), r.get("phase") or "official"
+            self.trades.append({"net_pnl": net, "charges": float(r.get("charges") or 0),
+                                "exit_reason": r.get("exit_reason"), "phase": phase})
+            if phase == "official":
+                self.realized += net
+                self.ntr += 1
+            else:
+                self.shadow_realized += net
+                self.nshadow += 1
+        self.equity = self.day_start + self.realized
+        self._check_limit(now)
+        self.log(f"Restored {len(rows)} earlier trade(s) for today: official {self.realized:+,.0f}, "
+                 f"after-limit {self.shadow_realized:+,.0f}. An open position from the earlier run, "
+                 f"if there was one, is not restored.", now)
+
+    def _check_limit(self, now: datetime):
+        if self.realized >= self.target_amt:
+            self._hit_limit(now, "TARGET_HIT")
+        elif self.realized <= -self.loss_amt:
+            self._hit_limit(now, "MAX_LOSS_HIT")
+
+    def _hit_limit(self, now: datetime, status: str, why: str = ""):
+        if self.limit_hit:
+            return
+        self.status, self.limit_hit = status, True
+        why = f" ({why})" if why else ""
+        if self.cfg.continue_after_limit:
+            self.log(f"Daily limit reached: {status}{why}. Official P&L is frozen at {self.realized:+,.0f}. "
+                     f"Paper trades continue for the record and are marked 'after_limit'.", now, kind="limit")
+        else:
+            self.halted = True
+            self.log(f"Daily limit reached: {status}{why} - no more trades today", now, kind="limit")
+
+    # ---- position handling
+    def close_pos(self, now: datetime, exit_fill: float, reason: str):
+        p = self.pos
+        exit_fill = tick(exit_fill)
+        gross = (exit_fill - p["entry_fill"]) * p["qty"]
+        ch = charges(self.cfg, p["entry_fill"] * p["qty"], exit_fill * p["qty"])
+        net = gross - ch
+        phase = p["phase"]
+        if phase == "official":
+            self.realized += net
+            self.equity += net
+        else:
+            self.shadow_realized += net
+        row = {"date": self.day, "phase": phase, "symbol": p["sym"], "side": p["side"], "strike": p["strike"],
+               "expiry": p["expiry"], "entry_time": p["entry_time"].strftime("%H:%M:%S"),
+               "exit_time": now.strftime("%H:%M:%S"), "entry_premium": p["entry_fill"],
+               "exit_premium": exit_fill, "lots": p["lots"], "qty": p["qty"],
+               "gross_pnl": round(gross, 2), "charges": round(ch, 2), "net_pnl": round(net, 2),
+               "exit_reason": reason, "vix": p["vix"], "leg_pct": p["leg_pct"]}
+        self.trades.append(row)
+        new = not os.path.exists(self.trades_path)
+        with open(self.trades_path, "a", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=list(row))
+            if new:
+                w.writeheader()
+            w.writerow(row)
+        self.store.insert("trades", [{
+            "run_id": self.run_id, "trade_date": self.day.isoformat(), "phase": phase, "symbol": p["sym"],
+            "side": p["side"], "strike": p["strike"], "expiry": p["expiry"].isoformat(),
+            "entry_ts": p["entry_time"].isoformat(), "exit_ts": now.isoformat(),
+            "entry_premium": p["entry_fill"], "exit_premium": exit_fill, "lots": p["lots"], "qty": p["qty"],
+            "gross_pnl": round(gross, 2), "charges": round(ch, 2), "net_pnl": round(net, 2),
+            "exit_reason": reason, "vix": p["vix"], "leg_pct": p["leg_pct"]}],
+            on_conflict="trade_date,symbol,entry_ts")
+        tag = "[after-limit] " if phase == "after_limit" else ""
+        self.log(f"{tag}EXIT {p['sym']} {p['side']} {p['strike']:g} @ {exit_fill} ({reason}) net {net:+,.0f} | "
+                 f"official day {self.realized:+,.0f} ({self.realized / self.day_start * 100:+.2f}%)",
+                 now, kind="trade")
+        self.cooldown[p["sym"]] = now + BAR * self.cfg.cooldown_bars
+        self.pos = None
+        if phase == "official":
+            self._check_limit(now)
+        self.push_status(now, force=True)
+
+    def on_poll(self, now: datetime):
+        """Check the open position against live bid/ask. Called every few seconds."""
+        p = self.pos
+        if p is None:
+            return
+        q = self.c.quotes([p["key"]]).get(p["key"])
+        if not q:
+            return
+        bid, ltp = best_price(q, "buy"), float(q.get("last_price") or 0)
+        if bid > 0:
+            p["last_bid"] = bid
+            p["unrealized"] = round((bid - p["entry_fill"]) * p["qty"]
+                                    - charges(self.cfg, p["entry_fill"] * p["qty"], bid * p["qty"]), 2)
+        if now.time() >= self.cfg.squareoff:
+            self.close_pos(now, bid or ltp or p["entry_fill"], "EOD")
+            return
+        if bid <= 0:
+            return                                          # no bid: cannot sell, wait
+        if bid <= p["sl"]:
+            self.close_pos(now, bid, "SL")
+        elif bid >= p["tp"]:
+            self.close_pos(now, bid, "TP")
+        elif p["phase"] == "official":                      # the day limits only apply to official trades
+            if self.realized + p["unrealized"] >= self.target_amt:
+                self.close_pos(now, bid, "DAY_TARGET")
+            elif self.realized + p["unrealized"] <= -self.loss_amt:
+                self.close_pos(now, bid, "DAY_STOP")
+
+    # ---- entries (called once per completed 5-minute bar)
+    def on_bar_close(self, now: datetime):
+        cfg = self.cfg
+        if self.halted or self.pos is not None:
+            return
+        count, cap = ((self.nshadow, cfg.max_shadow_trades) if self.limit_hit
+                      else (self.ntr, cfg.max_trades_per_day))
+        if count >= cap:
+            return
+        if not (cfg.entry_start <= now.time() <= cfg.entry_end):
+            return
+        v = self.c.quotes([self.ins["vix"]]).get(self.ins["vix"])
+        if not v:
+            self.log("scan skipped: India VIX quote unavailable", now)
+            return
+        vix = float(v["last_price"])
+        self.last_vix = round(vix, 2)
+        if not (cfg.vix_min <= vix <= cfg.vix_max):
+            self.skip("vix_out_of_band")
+            self.last_scan = f"VIX {vix:.2f} outside {cfg.vix_min}-{cfg.vix_max}, no trades"
+            self.log("scan: " + self.last_scan, now, kind="scan")
+            return
+
+        best, reasons = None, []
+        now_naive = now.replace(tzinfo=None)
+        for s in self.symbols:
+            if self.cooldown.get(s, now) > now:
+                continue
+            df = self.c.intraday(self.ins["spot"][s])
+            if df.empty:
+                continue
+            df = df[(df.index.date == self.day) & (df.index + BAR <= now_naive + timedelta(seconds=30))]
+            res, why = detect_setup(cfg, df)
+            if res is None:
+                reasons.append(f"{s}: {why}")
+                if why != "not_enough_bars":
+                    self.skip(why)
+                continue
+            side, score = res
+            if best is None or score > best[0]:
+                best = (score, s, side)
+        if best is None:
+            self.last_scan = f"VIX {vix:.2f} - no setup ({'; '.join(reasons) or 'cooldown'})"
+            self.log("scan: " + self.last_scan, now, kind="scan")
+            return
+        self.last_scan = f"setup in {best[1]} -> {best[2]} (trend leg {best[0]:.2f}%)"
+        self.log("scan: " + self.last_scan, now, kind="scan")
+        self.try_enter(now, best[1], best[2], vix, best[0])
+
+    def try_enter(self, now: datetime, sym: str, side: str, vix: float, leg: float):
+        cfg = self.cfg
+        phase = "after_limit" if self.limit_hit else "official"
+        spot_q = self.c.quotes([self.ins["spot"][sym]]).get(self.ins["spot"][sym])
+        if not spot_q:
+            return
+        spot = float(spot_q["last_price"])
+        contracts = [c for c in self.ins["opts"][sym][side]
+                     if (c["expiry"] - self.day).days >= cfg.min_dte]
+        if not contracts:
+            self.skip("no_contracts")
+            return
+        expiry = min(c["expiry"] for c in contracts)
+        chain = sorted((c for c in contracts if c["expiry"] == expiry), key=lambda c: c["strike"])
+        strikes = [c["strike"] for c in chain]
+        atm = min(range(len(strikes)), key=lambda i: abs(strikes[i] - spot))
+        step = 1 if side == "CE" else -1
+        cand = [chain[atm + step * k] for k in range(cfg.max_otm_steps + 1)
+                if 0 <= atm + step * k < len(chain)]
+        qs = self.c.quotes([c["key"] for c in cand])
+        pick = None
+        for c in reversed(cand):                            # most OTM first, then towards ATM
+            q = qs.get(c["key"])
+            if not q:
+                continue
+            ask, bid = best_price(q, "sell"), best_price(q, "buy")
+            if ask <= 0 or bid <= 0 or ask < cfg.min_premium:
+                continue
+            if (ask - bid) / ask * 100 > self.o.max_spread_pct:
+                self.skip("spread_too_wide")
+                continue
+            if float(q.get("volume") or 0) < self.o.min_opt_volume:
+                self.skip("option_volume_low")
+                continue
+            pick = (c, ask)
+            break
+        if pick is None:
+            self.log(f"{sym}: no strike passes premium>={cfg.min_premium:g}, spread<={self.o.max_spread_pct}%, "
+                     f"volume>={self.o.min_opt_volume}", now)
+            return
+        c, ask = pick
+        entry_fill = tick(ask)
+        base = self.day_start if phase == "after_limit" else self.equity
+        nlots = int(base * cfg.alloc_pct / 100 // (entry_fill * c["lot"]))
+        tp, sl = entry_fill * (1 + cfg.tp_pct / 100), entry_fill * (1 - cfg.sl_pct / 100)
+        sl_exit = tick(sl * (1 - cfg.slippage_pct / 100))   # buffer for a bad stop fill
+        budget = self.loss_amt if phase == "after_limit" else self.loss_amt + self.realized
+        lots_by_capital = nlots
+        while nlots >= 1:                                   # worst case must fit the daily loss budget
+            q_ = nlots * c["lot"]
+            worst = (entry_fill - sl_exit) * q_ + charges(cfg, entry_fill * q_, sl_exit * q_)
+            if worst <= budget:
+                break
+            nlots -= 1
+        if nlots < 1:
+            if lots_by_capital >= 1 and phase == "official":
+                # Sizing keeps a stop-loss inside the daily loss limit, so the -8% line is never crossed;
+                # when the budget left cannot fund even one lot the limit is effectively reached.
+                self._hit_limit(now, "MAX_LOSS_HIT", "remaining loss budget too small for one lot")
+                return
+            self.skip("capital_or_loss_budget_too_small")
+            self.log(f"{sym}: not enough capital for 1 lot", now)
+            return
+        qty = nlots * c["lot"]
+        net_tp = (tp - entry_fill) * qty - charges(cfg, entry_fill * qty, tp * qty)
+        if net_tp <= 0:
+            self.skip("target_does_not_cover_charges")
+            self.log(f"{sym}: +{cfg.tp_pct}% target would not cover charges, skipped", now)
+            return
+        self.pos = {"sym": sym, "side": side, "key": c["key"], "strike": c["strike"], "expiry": c["expiry"],
+                    "lots": nlots, "qty": qty, "entry_fill": entry_fill, "tp": tp, "sl": sl,
+                    "entry_time": now, "vix": round(vix, 2), "leg_pct": round(leg, 2), "phase": phase}
+        if phase == "official":
+            self.ntr += 1
+        else:
+            self.nshadow += 1
+        tag = "[after-limit] " if phase == "after_limit" else ""
+        self.log(f"{tag}ENTRY {sym} {side} {c['strike']:g} exp {c['expiry']} | {nlots} lot(s) x {c['lot']} "
+                 f"@ ask {entry_fill} | TP {tp:.2f} SL {sl:.2f} | VIX {vix:.2f} leg {leg:.2f}% "
+                 f"| spot {spot:.2f}", now, kind="trade")
+        self.push_status(now, force=True)
+
+    # ---- end of day
+    def report(self, now: datetime):
+        t = pd.DataFrame(self.trades)
+        pct = lambda x: x / self.day_start * 100
+        lines = [f"===== DAY REPORT {self.day} ({self.status}) =====",
+                 f"OFFICIAL: {self.realized:+,.2f} ({pct(self.realized):+.2f}%) from {self.ntr} trade(s)",
+                 f"AFTER LIMIT (record only): {self.shadow_realized:+,.2f} from {self.nshadow} trade(s)",
+                 f"IF TRADING HAD CONTINUED: {self.realized + self.shadow_realized:+,.2f} "
+                 f"({pct(self.realized + self.shadow_realized):+.2f}%)"]
+        if not t.empty:
+            lines.append(f"all trades: wins {(t.net_pnl > 0).sum()} / losses {(t.net_pnl <= 0).sum()} | "
+                         f"charges {t.charges.sum():,.2f}")
+            lines.append("exits: " + ", ".join(f"{k}={v}" for k, v in t.exit_reason.value_counts().items()))
+        if self.skips:
+            lines.append("skipped: " + ", ".join(f"{k}={v}" for k, v in self.skips.items()))
+        lines.append("PAPER TRADING ONLY - no real orders were placed.")
+        for ln in lines:
+            self.log(ln, now, kind="report")
+        off = t[t.phase == "official"] if not t.empty and "phase" in t else t
+        self.store.upsert("daily_summary", {
+            "trade_date": self.day.isoformat(), "run_id": self.run_id, "status": self.status,
+            "official_pnl": round(self.realized, 2), "official_pnl_pct": round(pct(self.realized), 2),
+            "official_trades": self.ntr, "after_limit_pnl": round(self.shadow_realized, 2),
+            "after_limit_trades": self.nshadow,
+            "wins": int((off.net_pnl > 0).sum()) if len(off) else 0,
+            "losses": int((off.net_pnl <= 0).sum()) if len(off) else 0,
+            "charges": round(float(t.charges.sum()), 2) if not t.empty else 0,
+            "skips": self.skips}, "trade_date")
+
+
+# --------------------------------------------------------------------------- runner
+def now_ist() -> datetime:
+    return datetime.now(IST)
+
+
+def run(engine: LiveEngine, opts: LiveOpts):
+    cfg = engine.cfg
+    started = time.time()
+    now = now_ist()
+    engine.init_day(now)
+
+    def stop(msg: str, status: str):
+        engine.log(msg, now_ist())
+        engine.finish_run(status)
+        engine.flush(force=True)
+        sys.exit(0)
+
+    if now.weekday() >= 5:
+        stop("Weekend - market is closed.", "skipped_weekend")
+    open_dt = now.replace(hour=9, minute=15, second=0, microsecond=0)
+    close_dt = now.replace(hour=15, minute=30, second=0, microsecond=0)
+    if now >= close_dt:
+        stop("Market is already closed for today (15:30).", "skipped_closed")
+    if now < open_dt:
+        engine.log(f"Waiting for market open (09:15). Now {now:%H:%M:%S}")
+        while now_ist() < open_dt:
+            time.sleep(min(30, max(1, (open_dt - now_ist()).total_seconds())))
+        time.sleep(opts.bar_grace_sec)
+
+    # holiday check: the index must have ticked today
+    spot0 = engine.ins["spot"][engine.symbols[0]]
+    nq = engine.c.quotes([spot0]).get(spot0, {})
+    ts = str(nq.get("timestamp", ""))
+    if ts and ts[:10] != engine.day.isoformat():
+        stop(f"Index last tick is from {ts[:10]}, not today - market looks closed (holiday?).", "skipped_holiday")
+
+    engine.restore(now_ist())
+    now = now_ist()
+    next_bar = now.replace(second=0, microsecond=0) - timedelta(minutes=now.minute % 5) + BAR
+    next_scan = next_bar + timedelta(seconds=opts.bar_grace_sec)
+    engine.log("Running. Ctrl+C to stop (an open paper position will be closed at the last bid).")
+    engine.push_status(now, force=True)
+    status = "crashed"                      # replaced below on every clean exit path
+    try:
+        while True:
+            now = now_ist()
+            engine.on_poll(now)
+            if now >= next_scan:
+                engine.on_bar_close(now)
+                next_scan += BAR
+                engine.push_status(now, force=True)
+            else:
+                engine.push_status(now)
+            engine.flush()
+            if time.time() - started > opts.max_runtime_min * 60:
+                engine.log("Runner time limit reached - closing any open position and stopping.", now)
+                if engine.pos is not None:
+                    engine.close_pos(now, engine.pos.get("last_bid") or engine.pos["entry_fill"], "RUNNER_LIMIT")
+                status = "time_limit"
+                break
+            if engine.pos is None and (engine.halted or now.time() >= cfg.squareoff):
+                status = "done"
+                break
+            time.sleep(opts.poll_sec)
+    except KeyboardInterrupt:
+        status = "stopped"
+        if engine.pos is not None:
+            q = engine.c.quotes([engine.pos["key"]]).get(engine.pos["key"], {})
+            engine.close_pos(now_ist(), best_price(q, "buy") or engine.pos["entry_fill"], "MANUAL_STOP")
+    finally:
+        if status == "crashed":
+            engine.log("Run ended with an error - see the GitHub Actions log.", now_ist(), kind="error")
+        engine.report(now_ist())
+        engine.finished = True
+        engine.push_status(now_ist(), force=True)
+        engine.finish_run(status)
+        engine.flush(force=True)
+
+
+def check(client: UpstoxClient, ins: dict, symbols: list[str]):
+    print("Spot keys:", ins["spot"], "| VIX key:", ins["vix"])
+    keys = list(ins["spot"].values()) + [ins["vix"]]
+    got = client.quotes(keys)
+    for k in keys:
+        q = got.get(k)
+        print(f"  {k}: " + (f"last {q.get('last_price')} prev_close {q.get('prev_close_price')} "
+                            f"ts {q.get('timestamp')}" if q else "NO QUOTE - key may be wrong"))
+    for s in symbols:
+        chain = ins["opts"][s]
+        exps = sorted({c["expiry"] for t in ("CE", "PE") for c in chain[t]})
+        lots = sorted({c["lot"] for t in ("CE", "PE") for c in chain[t]})
+        print(f"  {s}: CE {len(chain['CE'])}, PE {len(chain['PE'])} contracts | lot size {lots} "
+              f"| next expiries {[e.isoformat() for e in exps[:3]]}")
+        df = client.intraday(ins["spot"][s])
+        print(f"  {s}: {len(df)} five-minute candles from the intraday API today")
+    print("Check done.")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Live paper trading on Upstox data (no real orders)")
+    ap.add_argument("--symbols", nargs="+", default=None, choices=list(LIVE_INDEX))
+    ap.add_argument("--capital", type=float, default=None)
+    ap.add_argument("--tp", type=float, default=None)
+    ap.add_argument("--sl", type=float, default=None)
+    ap.add_argument("--leg", type=float, default=None, help="minimum trend leg size %% of the index")
+    ap.add_argument("--vix-min", type=float, default=None)
+    ap.add_argument("--vix-max", type=float, default=None)
+    ap.add_argument("--min-opt-volume", type=int, default=None)
+    ap.add_argument("--max-spread", type=float, default=None, help="max bid-ask spread %% of ask")
+    ap.add_argument("--no-continue", action="store_true",
+                    help="stop for the day at the +10%% / -8%% limit instead of continuing as after_limit")
+    ap.add_argument("--check", action="store_true", help="smoke test the API connection and exit")
+    a = ap.parse_args()
+
+    token = os.environ.get("UPSTOX_ACCESS_TOKEN")
+    if not token:
+        sys.exit("Set UPSTOX_ACCESS_TOKEN first (see the notes at the top of this file).")
+    url, key = os.environ.get("SUPABASE_URL"), os.environ.get("SUPABASE_SERVICE_KEY")
+    store = Store(url, key) if url and key else NullStore()
+
+    settings = store.get_settings()                          # defaults < dashboard settings < CLI flags
+    cfg, opts, applied = apply_settings(Config(), LiveOpts(), settings)
+    cli = {"capital": a.capital, "tp_pct": a.tp, "sl_pct": a.sl, "leg_min_pct": a.leg, "vix_min": a.vix_min,
+           "vix_max": a.vix_max}
+    cfg = replace(cfg, **{k: v for k, v in cli.items() if v is not None})
+    if a.min_opt_volume is not None:
+        opts = replace(opts, min_opt_volume=a.min_opt_volume)
+    if a.max_spread is not None:
+        opts = replace(opts, max_spread_pct=a.max_spread)
+    if a.no_continue:
+        cfg = replace(cfg, continue_after_limit=False)
+    symbols = a.symbols or [s for s in settings.get("symbols", []) if s in LIVE_INDEX] or DEFAULT_SYMBOLS
+
+    client = UpstoxClient(token)
+    ins = load_instruments(symbols)
+    if a.check:
+        check(client, ins, symbols)
+        if store.enabled:
+            ok = store._req("GET", "settings", {"id": "eq.1", "select": "id"})
+            print("  Supabase:", "connected" if ok is not None else "FAILED (see message above)",
+                  "| saved settings:", sorted(applied) or "none")
+        else:
+            print("  Supabase: not configured (SUPABASE_URL / SUPABASE_SERVICE_KEY missing)")
+        return
+
+    params = {k: (str(v) if isinstance(v, dtime) else v) for k, v in asdict(cfg).items()}
+    params.update({"symbols": symbols, "max_spread_pct": opts.max_spread_pct,
+                   "min_opt_volume": opts.min_opt_volume})
+    run_id = store.start_run(now_ist().date(), params, os.environ.get("GITHUB_RUN_URL"))
+    if settings.get("enabled") is False:
+        print("Trading is switched off in the dashboard settings (enabled = false). Exiting.")
+        store.update_run(run_id, {"status": "disabled", "finished_at": now_ist().isoformat()})
+        return
+    run(LiveEngine(cfg, opts, client, ins, symbols, store=store, run_id=run_id), opts)
+
+
+if __name__ == "__main__":
+    main()

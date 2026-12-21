@@ -1,0 +1,481 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Options paper trader</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='10' fill='%230F4C3F'/%3E%3Cpath d='M12 44l12-14 10 8 18-22' fill='none' stroke='%23F4F1E8' stroke-width='5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg: #F5F4EE;
+    --surface: #FFFFFF;
+    --ink: #17221F;
+    --muted: #65726D;
+    --rule: #DCDFD6;
+    --accent: #0F4C3F;
+    --accent-ink: #FFFFFF;
+    --gain: #1B7A4A;
+    --loss: #B2362D;
+    --warn: #9A6A00;
+    --gain-bg: #E3F1E8;
+    --loss-bg: #F7E3E0;
+    --warn-bg: #F8EDCF;
+    --neutral-bg: #E8EAE3;
+    --sans: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0F1513; --surface: #161E1B; --ink: #E4EBE7; --muted: #93A19B; --rule: #27322E;
+      --accent: #4DB596; --accent-ink: #0B1210; --gain: #52C288; --loss: #F0796F; --warn: #E0B04A;
+      --gain-bg: #17342A; --loss-bg: #3A1E1B; --warn-bg: #3A3016; --neutral-bg: #212B27;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #0F1513; --surface: #161E1B; --ink: #E4EBE7; --muted: #93A19B; --rule: #27322E;
+    --accent: #4DB596; --accent-ink: #0B1210; --gain: #52C288; --loss: #F0796F; --warn: #E0B04A;
+    --gain-bg: #17342A; --loss-bg: #3A1E1B; --warn-bg: #3A3016; --neutral-bg: #212B27;
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font-family: var(--sans); font-size: 15px;
+         line-height: 1.5; font-variant-numeric: tabular-nums; }
+  [hidden] { display: none !important; }
+  h1, h2, h3, p { margin: 0; }
+  a { color: var(--accent); }
+  button, input, select { font: inherit; color: inherit; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  .wrap { max-width: 1100px; margin: 0 auto; padding: 0 16px; }
+
+  /* login */
+  .login { min-height: 100vh; display: grid; place-items: center; padding: 24px 16px; }
+  .login-card { width: 100%; max-width: 380px; background: var(--surface); border: 1px solid var(--rule); padding: 28px; }
+  .login-card h1 { font-size: 20px; font-weight: 600; margin-bottom: 4px; }
+  .login-card p { color: var(--muted); margin-bottom: 20px; }
+  label { display: block; font-weight: 500; margin: 14px 0 4px; }
+  input[type=text], input[type=email], input[type=password], input[type=number], input[type=time] {
+    width: 100%; padding: 9px 10px; background: var(--bg); border: 1px solid var(--rule); border-radius: 4px; }
+  .btn { display: inline-block; padding: 9px 16px; border-radius: 4px; border: 1px solid var(--accent);
+         background: var(--accent); color: var(--accent-ink); font-weight: 500; cursor: pointer; text-decoration: none; }
+  .btn.ghost { background: transparent; color: var(--accent); }
+  .btn:disabled { opacity: .55; cursor: default; }
+  .login-card .btn { width: 100%; margin-top: 20px; }
+  .error { color: var(--loss); margin-top: 12px; }
+  .note { color: var(--muted); font-size: 13px; }
+
+  /* header */
+  header.top { background: var(--surface); border-bottom: 1px solid var(--rule); }
+  .top-row { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; padding-top: 12px; padding-bottom: 12px; }
+  .brand { font-weight: 600; font-size: 16px; margin-right: auto; }
+  .brand small { display: block; font-weight: 400; font-size: 12px; color: var(--muted); }
+  nav.tabs { display: flex; gap: 2px; flex-wrap: wrap; }
+  nav.tabs a { padding: 8px 12px; text-decoration: none; color: var(--muted); border-bottom: 2px solid transparent; font-weight: 500; }
+  nav.tabs a[aria-current="page"] { color: var(--ink); border-bottom-color: var(--accent); }
+  .linkbtn { background: none; border: 0; color: var(--muted); cursor: pointer; padding: 8px; }
+
+  main { padding: 24px 0 64px; }
+  .stack > * + * { margin-top: 20px; }
+  h2.sec { font-size: 13px; font-weight: 600; color: var(--muted); margin-bottom: 8px; }
+  .card { background: var(--surface); border: 1px solid var(--rule); padding: 18px; }
+  .grid { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); }
+  .stat .label { color: var(--muted); font-size: 13px; }
+  .stat .value { font-size: 26px; font-weight: 600; line-height: 1.2; }
+  .stat .sub { color: var(--muted); font-size: 13px; }
+  .gain { color: var(--gain); } .loss { color: var(--loss); }
+
+  .pill { display: inline-block; padding: 2px 10px; border-radius: 99px; font-size: 13px; font-weight: 500; background: var(--neutral-bg); }
+  .pill.gain { background: var(--gain-bg); color: var(--gain); }
+  .pill.loss { background: var(--loss-bg); color: var(--loss); }
+  .pill.warn { background: var(--warn-bg); color: var(--warn); }
+  .banner { padding: 10px 14px; border: 1px solid var(--warn); background: var(--warn-bg); color: var(--ink); }
+  .banner.bad { border-color: var(--loss); background: var(--loss-bg); }
+
+  /* limit bar */
+  .lbar { position: relative; display: flex; height: 10px; border-radius: 5px; overflow: hidden; margin-top: 14px; }
+  .lneg { background: var(--loss-bg); } .lpos { background: var(--gain-bg); }
+  .lbar .marker { position: absolute; top: -3px; width: 4px; height: 16px; background: var(--ink); border-radius: 2px; transform: translateX(-2px); }
+  .llabels { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); margin-top: 4px; }
+
+  /* tables */
+  .tablewrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--rule); }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { padding: 9px 12px; text-align: left; white-space: nowrap; border-bottom: 1px solid var(--rule); }
+  th { font-weight: 500; color: var(--muted); font-size: 13px; }
+  td.num, th.num { text-align: right; }
+  tbody tr:last-child td { border-bottom: 0; }
+  tr.click { cursor: pointer; } tr.click:hover td { background: var(--bg); }
+  .empty { padding: 28px 16px; color: var(--muted); text-align: center; }
+
+  /* events */
+  .events { max-height: 360px; overflow: auto; background: var(--surface); border: 1px solid var(--rule); }
+  .ev { display: grid; grid-template-columns: 64px 1fr; gap: 10px; padding: 6px 12px; border-bottom: 1px solid var(--rule); font-size: 13px; }
+  .ev:last-child { border-bottom: 0; }
+  .ev time { color: var(--muted); }
+  .ev.trade .msg { font-weight: 500; } .ev.limit .msg { color: var(--warn); font-weight: 500; } .ev.error .msg { color: var(--loss); }
+  .ev .msg { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+  /* filters row */
+  .filters { display: flex; gap: 12px; flex-wrap: wrap; align-items: end; margin-bottom: 12px; }
+  .filters label { margin: 0 0 4px; font-size: 13px; color: var(--muted); font-weight: 500; }
+  select { padding: 8px 10px; background: var(--surface); border: 1px solid var(--rule); border-radius: 4px; }
+
+  /* bars (filters view) */
+  .barrow { display: grid; grid-template-columns: minmax(150px, 280px) 1fr 70px; gap: 12px; align-items: center; padding: 8px 0; }
+  .barrow .track { height: 10px; background: var(--neutral-bg); border-radius: 5px; overflow: hidden; }
+  .barrow .fill { height: 100%; background: var(--accent); }
+  .barrow .count { text-align: right; }
+
+  /* settings */
+  .fields { display: grid; gap: 4px 20px; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+  .field .help { color: var(--muted); font-size: 12px; }
+  .check { display: flex; gap: 10px; align-items: start; margin: 12px 0; font-weight: 500; }
+  .check input { margin-top: 4px; }
+  .check .help { display: block; font-weight: 400; color: var(--muted); font-size: 12px; }
+  .actions { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-top: 20px; }
+  .ok { color: var(--gain); }
+  svg.chart { width: 100%; height: auto; display: block; }
+  .legend { display: flex; gap: 18px; font-size: 13px; color: var(--muted); margin-top: 6px; flex-wrap: wrap; }
+  .legend i { display: inline-block; width: 14px; height: 3px; vertical-align: middle; margin-right: 6px; }
+  footer { padding: 24px 0 40px; color: var(--muted); font-size: 12px; }
+
+  @media (max-width: 640px) {
+    .stat .value { font-size: 22px; }
+    .barrow { grid-template-columns: 1fr 60px; } .barrow .track { grid-column: 1 / -1; grid-row: 2; }
+  }
+</style>
+</head>
+<body>
+
+<section class="login" id="login" hidden>
+  <form class="login-card" id="loginForm">
+    <h1>Options paper trader</h1>
+    <p>Sign in to see today's run, the history and your settings.</p>
+    <div id="setupMsg" class="banner bad" hidden>Open <code>docs/config.js</code> and fill in your Supabase URL and public key first.</div>
+    <label for="email">Email</label>
+    <input id="email" type="email" autocomplete="username" required>
+    <label for="password">Password</label>
+    <input id="password" type="password" autocomplete="current-password" required>
+    <button class="btn" id="loginBtn" type="submit">Sign in</button>
+    <p class="error" id="loginErr" role="alert"></p>
+  </form>
+</section>
+
+<div id="app" hidden>
+  <header class="top">
+    <div class="wrap top-row">
+      <div class="brand">Options paper trader<small>Paper trading only. No real orders.</small></div>
+      <nav class="tabs" aria-label="Sections">
+        <a href="#today">Today</a>
+        <a href="#history">History</a>
+        <a href="#trades">Trades</a>
+        <a href="#filters">Why no trades</a>
+        <a href="#settings">Settings</a>
+      </nav>
+      <button class="linkbtn" id="signOut" type="button">Sign out</button>
+    </div>
+  </header>
+  <main><div class="wrap" id="view" aria-live="polite"></div></main>
+  <footer><div class="wrap">All figures are simulated with live prices. Fills use the real bid and ask. Charges and taxes are included.</div></footer>
+</div>
+
+<script src="config.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+<script>
+(function () {
+  "use strict";
+  var CFG = window.APP_CONFIG || {};
+  var configured = CFG.SUPABASE_URL && CFG.SUPABASE_ANON_KEY && CFG.SUPABASE_URL.indexOf("YOUR-PROJECT") === -1 && CFG.SUPABASE_ANON_KEY.indexOf("YOUR-PUBLIC") === -1;
+
+  /* ---------- helpers ---------- */
+  var $ = function (s, el) { return (el || document).querySelector(s); };
+  function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) { return ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]; }); }
+  function num(n) { return n == null || n === "" ? null : Number(n); }
+  function inr(n, d) { n = num(n); if (n == null || isNaN(n)) return "–"; d = d || 0; return (n < 0 ? "-" : "") + "₹" + Math.abs(n).toLocaleString("en-IN", { minimumFractionDigits: d, maximumFractionDigits: d }); }
+  function sinr(n, d) { n = num(n); if (n == null || isNaN(n)) return "–"; return (n > 0 ? "+" : "") + inr(n, d); }
+  function pct(n, d) { n = num(n); if (n == null || isNaN(n)) return "–"; return (n > 0 ? "+" : "") + n.toFixed(d == null ? 2 : d) + "%"; }
+  function cls(n) { n = num(n); return n > 0 ? "gain" : n < 0 ? "loss" : ""; }
+  function istDate(d) { return (d || new Date()).toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" }); }
+  function hm(ts) { return ts ? new Date(ts).toLocaleTimeString("en-GB", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "–"; }
+  function shortDate(s) { return new Date(s + "T00:00:00").toLocaleDateString("en-GB", { day: "2-digit", month: "short" }); }
+  function ago(ts) { var s = Math.max(0, (Date.now() - new Date(ts).getTime()) / 1000); return s < 90 ? Math.round(s) + " s ago" : s < 5400 ? Math.round(s / 60) + " min ago" : Math.round(s / 3600) + " h ago"; }
+  var DEFAULT_CAPITAL = 100000;
+
+  var STATE = { scanning: ["Scanning for setups", ""], in_trade: ["In a trade", "gain"], after_limit: ["After the daily limit (record only)", "warn"], stopped_for_day: ["Stopped for the day", "warn"], done: ["Finished for today", ""] };
+  var DAYSTATUS = { TARGET_HIT: ["Target hit", "gain"], MAX_LOSS_HIT: ["Max loss hit", "loss"], NORMAL: ["Normal day", ""] };
+  var REASONS = {
+    no_trend_leg: "No clear up or down move before the pause",
+    price_not_in_zone: "Price is not in the buy zone of the range",
+    consolidation_range: "The pause is too wide or too tight",
+    no_pullback_or_trend_broken: "No real dip or bounce, or the trend broke",
+    too_quiet: "Market too quiet",
+    too_volatile: "Market too volatile",
+    vix_out_of_band: "India VIX outside the allowed band",
+    spread_too_wide: "Option bid-ask gap too wide",
+    option_volume_low: "Option volume too low",
+    target_does_not_cover_charges: "2% target would not cover charges",
+    no_contracts: "No option contracts found",
+    capital_or_loss_budget_too_small: "Not enough capital for one lot"
+  };
+  function phaseBadge(p) { return p === "after_limit" ? '<span class="pill warn">After limit</span>' : '<span class="pill">Official</span>'; }
+
+  /* ---------- supabase ---------- */
+  var sb = null;
+  if (configured && window.supabase) sb = window.supabase.createClient(CFG.SUPABASE_URL, CFG.SUPABASE_ANON_KEY);
+
+  function q(promise) {
+    return promise.then(function (r) { if (r.error) throw new Error(r.error.message); return r.data; });
+  }
+
+  /* ---------- auth ---------- */
+  var loginEl = $("#login"), appEl = $("#app"), viewEl = $("#view");
+  var timer = null;
+
+  function showLogin() { clearInterval(timer); appEl.hidden = true; loginEl.hidden = false; $("#setupMsg").hidden = !!sb; }
+  function showApp() { loginEl.hidden = true; appEl.hidden = false; route(); }
+
+  $("#loginForm").addEventListener("submit", function (e) {
+    e.preventDefault();
+    if (!sb) return;
+    var btn = $("#loginBtn"); btn.disabled = true; $("#loginErr").textContent = "";
+    sb.auth.signInWithPassword({ email: $("#email").value.trim(), password: $("#password").value }).then(function (r) {
+      btn.disabled = false;
+      if (r.error) $("#loginErr").textContent = "Could not sign in: " + r.error.message;
+    });
+  });
+  $("#signOut").addEventListener("click", function () { if (sb) sb.auth.signOut(); });
+
+  /* ---------- routing ---------- */
+  var VIEWS = { today: viewToday, history: viewHistory, trades: viewTrades, filters: viewFilters, settings: viewSettings };
+  function route() {
+    var name = (location.hash || "#today").slice(1);
+    if (!VIEWS[name]) name = "today";
+    document.querySelectorAll("nav.tabs a").forEach(function (a) { a.toggleAttribute("aria-current", a.getAttribute("href") === "#" + name); if (a.getAttribute("href") === "#" + name) a.setAttribute("aria-current", "page"); });
+    clearInterval(timer);
+    viewEl.innerHTML = '<p class="note">Loading…</p>';
+    var run = function () { return VIEWS[name]().catch(function (err) { viewEl.innerHTML = '<div class="banner bad">Could not load data: ' + esc(err.message) + '</div>'; }); };
+    run();
+    if (name === "today") timer = setInterval(function () { if (!document.hidden) run(); }, 15000);
+  }
+  window.addEventListener("hashchange", route);
+
+  /* ---------- small renderers ---------- */
+  function table(cols, rows, opts) {
+    opts = opts || {};
+    if (!rows.length) return '<div class="tablewrap"><div class="empty">' + esc(opts.empty || "Nothing here yet.") + "</div></div>";
+    var h = "<thead><tr>" + cols.map(function (c) { return '<th class="' + (c.num ? "num" : "") + '">' + esc(c.h) + "</th>"; }).join("") + "</tr></thead>";
+    var b = "<tbody>" + rows.map(function (r) {
+      return "<tr" + (opts.click ? ' class="click" data-key="' + esc(opts.click(r)) + '"' : "") + ">" + cols.map(function (c) { return '<td class="' + (c.num ? "num " : "") + (c.cls ? c.cls(r) : "") + '">' + c.v(r) + "</td>"; }).join("") + "</tr>";
+    }).join("") + "</tbody>";
+    return '<div class="tablewrap"><table>' + h + b + "</table></div>";
+  }
+  var TRADE_COLS = [
+    { h: "Date", v: function (t) { return esc(shortDate(t.trade_date)); } },
+    { h: "In", v: function (t) { return hm(t.entry_ts); } },
+    { h: "Out", v: function (t) { return hm(t.exit_ts); } },
+    { h: "Type", v: function (t) { return phaseBadge(t.phase); } },
+    { h: "Contract", v: function (t) { return esc(t.symbol + " " + Number(t.strike) + " " + t.side); } },
+    { h: "Lots", num: 1, v: function (t) { return esc(t.lots); } },
+    { h: "Entry", num: 1, v: function (t) { return esc(num(t.entry_premium)); } },
+    { h: "Exit", num: 1, v: function (t) { return esc(num(t.exit_premium)); } },
+    { h: "Reason", v: function (t) { return esc(t.exit_reason); } },
+    { h: "Net P&L", num: 1, cls: function (t) { return cls(t.net_pnl); }, v: function (t) { return sinr(t.net_pnl); } }
+  ];
+  function limitBar(p, up, down) {
+    var total = up + down, pos = Math.min(100, Math.max(0, (p + down) / total * 100)), zero = down / total * 100;
+    return '<div class="lbar" role="img" aria-label="Official day P&amp;L ' + esc(pct(p)) + ' between -' + down + '% and +' + up + '%"><span class="lneg" style="width:' + zero + '%"></span><span class="lpos" style="width:' + (100 - zero) + '%"></span><i class="marker" style="left:' + pos + '%"></i></div>' +
+      '<div class="llabels"><span>-' + down + '% max loss</span><span>0</span><span>+' + up + '% target</span></div>';
+  }
+  function lineChart(series, labels) {
+    var W = 720, H = 230, L = 48, R = 12, T = 12, B = 26;
+    var all = [0]; series.forEach(function (s) { all = all.concat(s.values); });
+    var min = Math.min.apply(null, all), max = Math.max.apply(null, all);
+    if (max - min < 1) { max += 0.5; min -= 0.5; }
+    var n = labels.length, x = function (i) { return n === 1 ? L + (W - L - R) / 2 : L + i * (W - L - R) / (n - 1); }, y = function (v) { return T + (max - v) / (max - min) * (H - T - B); };
+    var out = '<svg class="chart" viewBox="0 0 ' + W + " " + H + '" role="img" aria-label="Cumulative profit and loss in percent">';
+    [min, 0, max].forEach(function (v) { out += '<line x1="' + L + '" x2="' + (W - R) + '" y1="' + y(v) + '" y2="' + y(v) + '" stroke="var(--rule)" ' + (v === 0 ? 'stroke-width="1.5"' : 'stroke-dasharray="3 4"') + "/>" + '<text x="' + (L - 6) + '" y="' + (y(v) + 4) + '" text-anchor="end" font-size="11" fill="var(--muted)">' + v.toFixed(1) + "%</text>"; });
+    series.forEach(function (s) {
+      out += '<polyline fill="none" stroke="' + s.color + '" stroke-width="2.2" stroke-linejoin="round" points="' + s.values.map(function (v, i) { return x(i) + "," + y(v); }).join(" ") + '"/>';
+    });
+    out += '<text x="' + L + '" y="' + (H - 6) + '" font-size="11" fill="var(--muted)">' + esc(labels[0]) + '</text><text x="' + (W - R) + '" y="' + (H - 6) + '" text-anchor="end" font-size="11" fill="var(--muted)">' + esc(labels[n - 1]) + "</text></svg>";
+    return out + '<div class="legend">' + series.map(function (s) { return '<span><i style="background:' + s.color + '"></i>' + esc(s.name) + "</span>"; }).join("") + "</div>";
+  }
+  function getCapital() { return q(sb.from("settings").select("data").eq("id", 1).maybeSingle()).then(function (d) { return num(d && d.data && d.data.capital) || DEFAULT_CAPITAL; }); }
+
+  /* ---------- TODAY ---------- */
+  function viewToday() {
+    var today = istDate();
+    var since = today + "T00:00:00+05:30";
+    return Promise.all([
+      q(sb.from("live_status").select("*").eq("id", 1).maybeSingle()),
+      q(sb.from("trades").select("*").eq("trade_date", today).order("entry_ts", { ascending: true })),
+      q(sb.from("events").select("ts,kind,message").gte("ts", since).order("ts", { ascending: false }).limit(60)),
+      getCapital()
+    ]).then(function (res) {
+      var st = res[0], trades = res[1] || [], events = res[2] || [], capital = res[3];
+      var html = '<div class="stack">';
+      if (!st || st.trade_date !== today) {
+        html += '<div class="banner">No run has reported yet today. The run starts around 09:35 IST on market days. ' + (st ? "Last run: " + esc(shortDate(st.trade_date)) + "." : "") + "</div>";
+      }
+      var live = st && st.trade_date === today;
+      if (live) {
+        var dayStart = num(st.equity) - num(st.official_pnl); if (!dayStart || dayStart <= 0) dayStart = capital;
+        var offPct = num(st.official_pnl) / dayStart * 100, shPct = num(st.after_limit_pnl) / dayStart * 100;
+        var s = STATE[st.state] || [st.state, ""];
+        var stale = st.state !== "done" && (Date.now() - new Date(st.updated_at).getTime()) > 150000;
+        html += '<div class="card"><div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap"><span class="pill ' + s[1] + '">' + esc(s[0]) + '</span>' +
+          (st.limit_status && st.limit_status !== "NORMAL" ? '<span class="pill ' + (st.limit_status === "TARGET_HIT" ? "gain" : "loss") + '">' + esc((DAYSTATUS[st.limit_status] || [st.limit_status])[0]) + "</span>" : "") +
+          '<span class="note">Updated ' + esc(ago(st.updated_at)) + (st.vix != null ? " · India VIX " + esc(num(st.vix)) : "") + "</span></div>" +
+          (stale ? '<div class="banner bad" style="margin-top:12px">No update for a few minutes. The run may have stopped: check the GitHub Actions tab.</div>' : "") +
+          (st.last_scan ? '<p class="note" style="margin-top:10px">Last scan: ' + esc(st.last_scan) + "</p>" : "") + "</div>";
+        html += '<div class="grid">' +
+          '<div class="card stat"><div class="label">Official P&amp;L today</div><div class="value ' + cls(st.official_pnl) + '">' + sinr(st.official_pnl) + '</div><div class="sub">' + pct(offPct) + " of " + inr(dayStart) + " · " + esc(st.official_trades) + " trade(s)</div>" + limitBar(offPct, 10, 8) + "</div>" +
+          '<div class="card stat"><div class="label">After the limit (record only)</div><div class="value ' + cls(st.after_limit_pnl) + '">' + sinr(st.after_limit_pnl) + '</div><div class="sub">' + pct(shPct) + " · " + esc(st.after_limit_trades) + ' trade(s)</div></div>' +
+          '<div class="card stat"><div class="label">If trading had continued</div><div class="value ' + cls(num(st.official_pnl) + num(st.after_limit_pnl)) + '">' + sinr(num(st.official_pnl) + num(st.after_limit_pnl)) + '</div><div class="sub">' + pct(offPct + shPct) + " in total</div></div></div>";
+        if (st.position) {
+          var p = st.position;
+          html += '<div><h2 class="sec">Open position</h2><div class="card"><div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap"><strong>' + esc(p.symbol + " " + Number(p.strike) + " " + p.side) + "</strong>" + phaseBadge(p.phase) + '<span class="note">expires ' + esc(shortDate(p.expiry)) + " · " + esc(p.lots) + " lot(s) · in at " + esc(hm(p.entry_ts)) + '</span></div>' +
+            '<div class="grid" style="margin-top:12px"><div class="stat"><div class="label">Bought at</div><div class="value">' + esc(p.entry) + '</div></div><div class="stat"><div class="label">Bid now</div><div class="value">' + esc(p.last_bid == null ? "–" : p.last_bid) + '</div></div><div class="stat"><div class="label">Target / stop</div><div class="value">' + esc(p.tp) + " / " + esc(p.sl) + '</div></div><div class="stat"><div class="label">Unrealised</div><div class="value ' + cls(p.unrealized) + '">' + sinr(p.unrealized) + "</div></div></div></div></div>";
+        }
+      }
+      html += '<div><h2 class="sec">Today\'s trades</h2>' + table(TRADE_COLS.slice(1), trades, { empty: "No trades yet today." }) + "</div>";
+      html += '<div><h2 class="sec">Activity log</h2><div class="events">' + (events.length ? events.map(function (e) { return '<div class="ev ' + esc(e.kind) + '"><time>' + esc(hm(e.ts)) + '</time><span class="msg">' + esc(e.message) + "</span></div>"; }).join("") : '<div class="empty">Nothing logged yet today.</div>') + "</div></div></div>";
+      viewEl.innerHTML = html;
+    });
+  }
+
+  /* ---------- HISTORY ---------- */
+  function viewHistory() {
+    return Promise.all([q(sb.from("daily_summary").select("*").order("trade_date", { ascending: false }).limit(250)), getCapital()]).then(function (res) {
+      var days = res[0] || [], cap = res[1];
+      if (!days.length) { viewEl.innerHTML = '<div class="tablewrap"><div class="empty">No finished days yet. The first full day appears here after the run ends.</div></div>'; return; }
+      var asc = days.slice().reverse(), co = 0, ca = 0, off = [], all = [];
+      asc.forEach(function (d) { co += num(d.official_pnl) / cap * 100; ca += (num(d.official_pnl) + num(d.after_limit_pnl)) / cap * 100; off.push(co); all.push(ca); });
+      var wins = days.filter(function (d) { return num(d.official_pnl) > 0; }).length;
+      var tot = days.reduce(function (a, d) { return a + num(d.official_pnl); }, 0), totAll = days.reduce(function (a, d) { return a + num(d.official_pnl) + num(d.after_limit_pnl); }, 0);
+      var html = '<div class="stack"><div class="grid">' +
+        '<div class="card stat"><div class="label">Days recorded</div><div class="value">' + days.length + '</div><div class="sub">' + wins + " green · " + (days.length - wins) + " not green</div></div>" +
+        '<div class="card stat"><div class="label">Official P&amp;L (with the daily limits)</div><div class="value ' + cls(tot) + '">' + sinr(tot) + '</div><div class="sub">' + pct(tot / cap * 100) + " of " + inr(cap) + " per day, added up</div></div>" +
+        '<div class="card stat"><div class="label">If trading had continued</div><div class="value ' + cls(totAll) + '">' + sinr(totAll) + '</div><div class="sub">' + pct(totAll / cap * 100) + " added up</div></div></div>" +
+        '<div><h2 class="sec">Running total (each day starts from the same capital)</h2><div class="card">' + lineChart([{ name: "Official (stops at the limits)", color: "var(--accent)", values: off }, { name: "If trading had continued", color: "var(--warn)", values: all }], asc.map(function (d) { return shortDate(d.trade_date); })) + "</div></div>" +
+        '<div><h2 class="sec">Day by day</h2>' + table([
+          { h: "Date", v: function (d) { return esc(shortDate(d.trade_date)); } },
+          { h: "Result", v: function (d) { var s = DAYSTATUS[d.status] || [d.status || "–", ""]; return '<span class="pill ' + s[1] + '">' + esc(s[0]) + "</span>"; } },
+          { h: "Official trades", num: 1, v: function (d) { return esc(d.official_trades); } },
+          { h: "Official P&L", num: 1, cls: function (d) { return cls(d.official_pnl); }, v: function (d) { return sinr(d.official_pnl) + " (" + pct(d.official_pnl_pct) + ")"; } },
+          { h: "After-limit trades", num: 1, v: function (d) { return esc(d.after_limit_trades); } },
+          { h: "After-limit P&L", num: 1, cls: function (d) { return cls(d.after_limit_pnl); }, v: function (d) { return sinr(d.after_limit_pnl); } },
+          { h: "Won / lost", num: 1, v: function (d) { return esc(d.wins) + " / " + esc(d.losses); } }
+        ], days, { click: function (d) { return d.trade_date; } }) + '<p class="note" style="margin-top:8px">Click a day to see its trades.</p></div></div>';
+      viewEl.innerHTML = html;
+      viewEl.querySelectorAll("tr.click").forEach(function (tr) { tr.addEventListener("click", function () { sessionStorageSet("tradeDay", tr.dataset.key); location.hash = "#trades"; }); });
+    });
+  }
+  function sessionStorageSet(k, v) { try { sessionStorage.setItem(k, v); } catch (e) { window["_" + k] = v; } }
+  function sessionStorageTake(k) { var v = null; try { v = sessionStorage.getItem(k); sessionStorage.removeItem(k); } catch (e) { v = window["_" + k]; window["_" + k] = null; } return v; }
+
+  /* ---------- TRADES ---------- */
+  function viewTrades() {
+    var day = sessionStorageTake("tradeDay");
+    var query = sb.from("trades").select("*").order("entry_ts", { ascending: false }).limit(1000);
+    if (day) query = query.eq("trade_date", day);
+    return q(query).then(function (rows) {
+      rows = rows || [];
+      var reasons = Array.from(new Set(rows.map(function (r) { return r.exit_reason; }).filter(Boolean))).sort();
+      viewEl.innerHTML = '<div class="stack">' + (day ? '<div class="banner">Showing trades for ' + esc(shortDate(day)) + '. <a href="#trades" id="allTrades">Show all trades</a></div>' : "") +
+        '<div class="filters"><div><label for="fPhase">Type</label><select id="fPhase"><option value="">All</option><option value="official">Official</option><option value="after_limit">After limit</option></select></div>' +
+        '<div><label for="fSide">Side</label><select id="fSide"><option value="">Both</option><option value="CE">CE</option><option value="PE">PE</option></select></div>' +
+        '<div><label for="fReason">Exit reason</label><select id="fReason"><option value="">All</option>' + reasons.map(function (r) { return '<option value="' + esc(r) + '">' + esc(r) + "</option>"; }).join("") + "</select></div></div>" +
+        '<div id="tstats" class="grid"></div><div id="ttable"></div></div>';
+      var a = $("#allTrades"); if (a) a.addEventListener("click", function () { sessionStorageTake("tradeDay"); });
+      function draw() {
+        var f = { phase: $("#fPhase").value, side: $("#fSide").value, reason: $("#fReason").value };
+        var r = rows.filter(function (t) { return (!f.phase || t.phase === f.phase) && (!f.side || t.side === f.side) && (!f.reason || t.exit_reason === f.reason); });
+        var w = r.filter(function (t) { return num(t.net_pnl) > 0; }), l = r.filter(function (t) { return num(t.net_pnl) <= 0; });
+        var sw = w.reduce(function (a, t) { return a + num(t.net_pnl); }, 0), sl = l.reduce(function (a, t) { return a + num(t.net_pnl); }, 0), net = sw + sl;
+        var pf = sl < 0 ? (sw / -sl).toFixed(2) : (sw > 0 ? "no losses" : "–");
+        $("#tstats").innerHTML =
+          '<div class="card stat"><div class="label">Trades</div><div class="value">' + r.length + '</div><div class="sub">' + (r.length ? Math.round(w.length / r.length * 100) + "% won" : "–") + "</div></div>" +
+          '<div class="card stat"><div class="label">Net P&amp;L</div><div class="value ' + cls(net) + '">' + sinr(net) + '</div><div class="sub">charges ' + inr(r.reduce(function (a, t) { return a + num(t.charges || 0); }, 0)) + " paid</div></div>" +
+          '<div class="card stat"><div class="label">Average win / loss</div><div class="value">' + (w.length ? inr(sw / w.length) : "–") + " / " + (l.length ? inr(sl / l.length) : "–") + '</div><div class="sub">profit factor ' + pf + "</div></div>";
+        $("#ttable").innerHTML = table(TRADE_COLS, r, { empty: "No trades match." });
+      }
+      ["fPhase", "fSide", "fReason"].forEach(function (id) { $("#" + id).addEventListener("change", draw); });
+      draw();
+    });
+  }
+
+  /* ---------- WHY NO TRADES ---------- */
+  function viewFilters() {
+    return q(sb.from("daily_summary").select("trade_date,skips").order("trade_date", { ascending: false }).limit(60)).then(function (rows) {
+      var tot = {}; (rows || []).forEach(function (d) { Object.keys(d.skips || {}).forEach(function (k) { tot[k] = (tot[k] || 0) + Number(d.skips[k]); }); });
+      var keys = Object.keys(tot).sort(function (a, b) { return tot[b] - tot[a]; });
+      if (!keys.length) { viewEl.innerHTML = '<div class="tablewrap"><div class="empty">Nothing recorded yet. After a few days this shows which rule blocked the most scans.</div></div>'; return; }
+      var max = tot[keys[0]];
+      viewEl.innerHTML = '<div class="stack"><div><h2 class="sec">What stopped trades (last ' + rows.length + ' days)</h2><div class="card">' +
+        keys.map(function (k) { return '<div class="barrow"><span>' + esc(REASONS[k] || k) + '</span><div class="track"><div class="fill" style="width:' + (tot[k] / max * 100) + '%"></div></div><span class="count">' + tot[k] + "</span></div>"; }).join("") +
+        '</div><p class="note" style="margin-top:8px">Counts are 5-minute scans, not days. A rule at the top is the one that blocks most setups. If it is a number you chose, such as the volatility band, change it in Settings.</p></div></div>';
+    });
+  }
+
+  /* ---------- SETTINGS ---------- */
+  var FIELDS = [
+    ["capital", "Capital per day (₹)", "number", "Each day starts from this paper capital."],
+    ["daily_target_pct", "Daily target (%)", "number", "Official P&L stops here (the trades after it are marked)."],
+    ["daily_max_loss_pct", "Daily max loss (%)", "number", "Same, on the loss side."],
+    ["max_trades_per_day", "Official trades per day", "number", ""],
+    ["max_shadow_trades", "After-limit trades per day", "number", "Cap for the record-only trades."],
+    ["tp_pct", "Take profit (% of option price)", "number", ""],
+    ["sl_pct", "Stop loss (% of option price)", "number", ""],
+    ["vix_min", "India VIX minimum", "number", "Below this: too quiet, no trades."],
+    ["vix_max", "India VIX maximum", "number", "Above this: too volatile, no trades."],
+    ["bar_range_min_pct", "Candle size minimum (%)", "number", "Average 5-minute candle range. Smaller = too quiet."],
+    ["bar_range_max_pct", "Candle size maximum (%)", "number", "Larger = too wild."],
+    ["leg_min_pct", "Minimum trend move (%)", "number", "Size of the up or down move before the pause."],
+    ["max_spread_pct", "Max option bid-ask gap (%)", "number", ""],
+    ["min_opt_volume", "Min option volume", "number", ""],
+    ["entry_start", "First entry time", "time", "IST. The setup needs about 1.5 hours of candles anyway."],
+    ["entry_end", "Last entry time", "time", "IST."]
+  ];
+  function viewSettings() {
+    return q(sb.from("settings").select("data").eq("id", 1).maybeSingle()).then(function (row) {
+      var d = (row && row.data) || {};
+      var syms = d.symbols || ["NIFTY"];
+      var html = '<form id="sform" class="card"><div class="check"><input type="checkbox" id="s_enabled" ' + (d.enabled === false ? "" : "checked") + '><label for="s_enabled" style="margin:0">Trading enabled<span class="help">Turn off to skip the next runs (they exit straight away).</span></label></div>' +
+        '<div class="check"><input type="checkbox" id="s_cont" ' + (d.continue_after_limit === false ? "" : "checked") + '><label for="s_cont" style="margin:0">Keep paper trading after the daily limit<span class="help">The trades are saved and marked "after limit". Official P&amp;L stays frozen.</span></label></div>' +
+        '<div class="check"><span style="min-width:90px">Instruments</span><label style="margin:0;font-weight:400"><input type="checkbox" id="s_nifty" ' + (syms.indexOf("NIFTY") > -1 ? "checked" : "") + '> Nifty</label><label style="margin:0 0 0 14px;font-weight:400"><input type="checkbox" id="s_sensex" ' + (syms.indexOf("SENSEX") > -1 ? "checked" : "") + '> Sensex</label></div>' +
+        '<div class="fields">' + FIELDS.map(function (f) { var v = d[f[0]]; return '<div class="field"><label for="s_' + f[0] + '">' + esc(f[1]) + '</label><input id="s_' + f[0] + '" type="' + f[2] + '"' + (f[2] === "number" ? ' step="any"' : "") + ' value="' + esc(v == null ? "" : v) + '"><div class="help">' + esc(f[3]) + "</div></div>"; }).join("") + "</div>" +
+        '<div class="actions"><button class="btn" id="saveBtn" type="submit">Save settings</button><span id="saveMsg" role="status"></span></div>' +
+        '<p class="note" style="margin-top:14px">Changes apply from the next run. A run that is already going keeps the numbers it started with.</p></form>' +
+        '<div class="card" style="margin-top:20px"><h2 class="sec">Run now</h2><p>The run starts by itself around 09:35 IST on weekdays. To start one by hand, open the workflow and press "Run workflow".</p><div class="actions"><a class="btn ghost" target="_blank" rel="noopener" href="https://github.com/' + esc(CFG.GITHUB_REPO) + '/actions/workflows/paper-trade.yml">Open the workflow</a><a class="btn ghost" target="_blank" rel="noopener" href="https://github.com/' + esc(CFG.GITHUB_REPO) + '/actions">All runs and logs</a></div></div>';
+      viewEl.innerHTML = html;
+      $("#sform").addEventListener("submit", function (e) {
+        e.preventDefault();
+        var data = Object.assign({}, d);
+        data.enabled = $("#s_enabled").checked; data.continue_after_limit = $("#s_cont").checked;
+        data.symbols = [$("#s_nifty").checked ? "NIFTY" : null, $("#s_sensex").checked ? "SENSEX" : null].filter(Boolean);
+        var bad = null;
+        FIELDS.forEach(function (f) { var raw = $("#s_" + f[0]).value; if (raw === "") return; if (f[2] === "number") { var n = Number(raw); if (isNaN(n)) bad = f[1]; else data[f[0]] = n; } else data[f[0]] = raw; });
+        var msg = $("#saveMsg");
+        if (!data.symbols.length) bad = "Instruments (pick at least one)";
+        if (bad) { msg.className = "error"; msg.textContent = "Check this value: " + bad; return; }
+        $("#saveBtn").disabled = true; msg.className = "note"; msg.textContent = "Saving…";
+        sb.from("settings").upsert({ id: 1, data: data, updated_at: new Date().toISOString() }).then(function (r) {
+          $("#saveBtn").disabled = false;
+          if (r.error) { msg.className = "error"; msg.textContent = "Could not save: " + r.error.message; } else { d = data; msg.className = "ok"; msg.textContent = "Saved. It applies from the next run."; }
+        });
+      });
+    });
+  }
+
+  /* ---------- start ---------- */
+  if (!sb) { showLogin(); return; }
+  sb.auth.getSession().then(function (r) { if (r.data && r.data.session) showApp(); else showLogin(); });
+  sb.auth.onAuthStateChange(function (ev, session) { if (session) { if (appEl.hidden) showApp(); } else showLogin(); });
+})();
+</script>
+</body>
+</html>
