@@ -92,7 +92,7 @@ class Config:
     max_trades_per_day: int = 8
     continue_after_limit: bool = True   # keep paper trading after +10% / -8% (marked after_limit)
     max_shadow_trades: int = 20         # cap for those after-limit trades
-    cooldown_bars: int = 12             # bars to wait before re-entering the same stock
+    cooldown_bars: int = 3              # 5-minute bars to wait after an exit before the next entry (3 = 15 min)
 
     # market hours (times refer to BAR END)
     entry_start: dtime = dtime(10, 15)  # first 30-60 min are noisy; setup also needs ~1.5h of bars
@@ -130,6 +130,16 @@ class Config:
     zone_low: float = 0.05              # buy between 5% and 30% of the range (low, not lowest)
     zone_high: float = 0.30
 
+    # trend filter and price level
+    trend_ma_bars: int = 36             # slow average (bars); the last 12 closes must sit on the trend side of it
+    use_level: bool = True              # CE only just above the average low of the last N days + the consolidation,
+    level_days: int = 5                 # PE only just below the average high
+    level_band_pct: float = 1.0         # "just above" = within this % of the level
+
+    # execution: the setup is found on 5-minute candles, the entry waits for a 1-minute candle
+    confirm_1m: bool = True
+    max_hold_min: int = 45              # time stop: leave if the target is not reached by then (0 = off)
+
     # charges (VERIFY current rates; these are typical discount-broker option rates)
     brokerage_per_order: float = 20.0
     stt_sell_pct: float = 0.15
@@ -151,6 +161,13 @@ def charges(cfg: Config, buy_val: float, sell_val: float) -> float:
     stamp = cfg.stamp_buy_pct / 100 * buy_val
     gst = cfg.gst_pct / 100 * (brokerage + txn + sebi)
     return brokerage + stt + txn + sebi + stamp + gst
+
+
+def with_trend(cfg: Config, bars: pd.DataFrame, side: str) -> bool:
+    """Bigger trend: the last hour's average close must be on the trend side of the slower average."""
+    cl = bars["close"]
+    fast, slow = float(cl.tail(12).mean()), float(cl.tail(cfg.trend_ma_bars).mean())
+    return fast >= slow if side == "CE" else fast <= slow
 
 
 def detect_setup(cfg: Config, bars: pd.DataFrame):
@@ -196,6 +213,8 @@ def detect_setup(cfg: Config, bars: pd.DataFrame):
             return None, "no_pullback_or_trend_broken"
         if not (cfg.zone_low <= pos <= cfg.zone_high):
             return None, "price_not_in_zone"
+        if not with_trend(cfg, bars, "CE"):
+            return None, "against_trend"
         return ("CE", leg_pct), None
     bounce_pct = (mid - L) / L * 100                               # downtrend
     retrace = (mid - L) / (H - L)
@@ -203,6 +222,8 @@ def detect_setup(cfg: Config, bars: pd.DataFrame):
         return None, "no_pullback_or_trend_broken"
     if not (1 - cfg.zone_high <= pos <= 1 - cfg.zone_low):
         return None, "price_not_in_zone"
+    if not with_trend(cfg, bars, "PE"):
+        return None, "against_trend"
     return ("PE", leg_pct), None
 
 
@@ -247,8 +268,12 @@ class UpstoxClient:
         df["ts"] = pd.to_datetime(df["ts"], utc=True).dt.tz_convert("Asia/Kolkata").dt.tz_localize(None)
         return df.set_index("ts").sort_index()
 
-    def intraday(self, key: str) -> pd.DataFrame:
-        path = f"/v3/historical-candle/intraday/{quote(key, safe='')}/minutes/5"
+    def history(self, key: str, interval: int, to_date: date, from_date: date) -> pd.DataFrame:
+        path = f"/v3/historical-candle/{quote(key, safe='')}/minutes/{interval}/{to_date:%Y-%m-%d}/{from_date:%Y-%m-%d}"
+        return self._candles_to_df(self._get(path).get("data", {}).get("candles", []))
+
+    def intraday(self, key: str, interval: int = 5) -> pd.DataFrame:
+        path = f"/v3/historical-candle/intraday/{quote(key, safe='')}/minutes/{interval}"
         return self._candles_to_df(self._get(path).get("data", {}).get("candles", []))
 
     def daily(self, key: str, to_date: date, from_date: date) -> pd.DataFrame:
@@ -422,6 +447,11 @@ class LiveEngine:
         self.nshadow = 0                # after-limit trades
         self.skips: dict[str, int] = {}
         self.events: list[dict] = []
+        self.sigbuf: list[dict] = []    # scan / setup / confirm points for the dashboard chart
+        self.candbuf: list[dict] = []   # 5-minute index candles for the dashboard chart
+        self.pushed: dict[str, object] = {}
+        self.hist: dict[str, pd.DataFrame] = {}
+        self.armed: dict | None = None  # a 5-minute setup waiting for 1-minute confirmation
         self.last_flush = 0.0
         self.last_status = 0.0
         self.last_vix = None
@@ -445,12 +475,29 @@ class LiveEngine:
     def flush(self, force: bool = False):
         """Send buffered log lines to Supabase (batched, so the bot stays fast)."""
         if not self.store.enabled:
-            self.events.clear()
+            self.events.clear(); self.sigbuf.clear(); self.candbuf.clear()
             return
-        if self.events and (force or time.time() - self.last_flush > 20):
-            batch, self.events = self.events, []
-            self.store.insert("events", batch)
+        if (self.events or self.sigbuf or self.candbuf) and (force or time.time() - self.last_flush > 20):
+            ev, sg, cd = self.events, self.sigbuf, self.candbuf
+            self.events, self.sigbuf, self.candbuf = [], [], []
+            self.store.insert("events", ev)
+            self.store.insert("signals", sg)
+            self.store.insert("candles", cd, on_conflict="trade_date,symbol,ts")
             self.last_flush = time.time()
+
+    def signal(self, now: datetime, sym: str, kind: str, price=None, side=None, note: str = ""):
+        self.sigbuf.append({"trade_date": self.day.isoformat(), "ts": now.isoformat(), "symbol": sym, "kind": kind,
+                            "side": side, "price": None if price is None else round(float(price), 2), "note": note})
+
+    def push_candles(self, sym: str, df: pd.DataFrame):
+        if not self.store.enabled or df.empty:
+            return
+        last = self.pushed.get(sym)
+        for ts, r in (df if last is None else df[df.index > last]).iterrows():
+            self.candbuf.append({"trade_date": self.day.isoformat(), "symbol": sym,
+                                 "ts": ts.tz_localize(IST).isoformat(), "open": float(r["open"]),
+                                 "high": float(r["high"]), "low": float(r["low"]), "close": float(r["close"])})
+        self.pushed[sym] = df.index[-1]
 
     def push_status(self, now: datetime, force: bool = False):
         """One-row 'live status' the dashboard polls."""
@@ -504,6 +551,12 @@ class LiveEngine:
             net, phase = float(r["net_pnl"]), r.get("phase") or "official"
             self.trades.append({"net_pnl": net, "charges": float(r.get("charges") or 0),
                                 "exit_reason": r.get("exit_reason"), "phase": phase})
+            try:                                            # the cooldown after the last exit must survive a restart
+                ex = datetime.fromisoformat(str(r["exit_ts"])).astimezone(IST)
+                cd = ex + BAR * self.cfg.cooldown_bars
+                self.cooldown[r["symbol"]] = max(self.cooldown.get(r["symbol"], cd), cd)
+            except Exception:
+                pass
             if phase == "official":
                 self.realized += net
                 self.ntr += 1
@@ -552,7 +605,8 @@ class LiveEngine:
                "exit_time": now.strftime("%H:%M:%S"), "entry_premium": p["entry_fill"],
                "exit_premium": exit_fill, "lots": p["lots"], "qty": p["qty"],
                "gross_pnl": round(gross, 2), "charges": round(ch, 2), "net_pnl": round(net, 2),
-               "exit_reason": reason, "vix": p["vix"], "leg_pct": p["leg_pct"]}
+               "exit_reason": reason, "vix": p["vix"], "leg_pct": p["leg_pct"],
+               "hold_sec": int((now - p["entry_time"]).total_seconds())}
         self.trades.append(row)
         new = not os.path.exists(self.trades_path)
         with open(self.trades_path, "a", newline="", encoding="utf-8") as f:
@@ -570,8 +624,10 @@ class LiveEngine:
             on_conflict="trade_date,symbol,entry_ts")
         tag = "[after-limit] " if phase == "after_limit" else ""
         self.log(f"{tag}EXIT {p['sym']} {p['side']} {p['strike']:g} @ {exit_fill} ({reason}) net {net:+,.0f} | "
-                 f"official day {self.realized:+,.0f} ({self.realized / self.day_start * 100:+.2f}%)",
+                 f"official day {self.realized:+,.0f} ({self.realized / self.day_start * 100:+.2f}%) | "
+                 f"held {int((now - p['entry_time']).total_seconds())}s",
                  now, kind="trade")
+        self.signal(now, p["sym"], "exit", exit_fill, p["side"], reason)
         self.cooldown[p["sym"]] = now + BAR * self.cfg.cooldown_bars
         self.pos = None
         if phase == "official":
@@ -600,6 +656,8 @@ class LiveEngine:
             self.close_pos(now, bid, "SL")
         elif bid >= p["tp"]:
             self.close_pos(now, bid, "TP")
+        elif self.cfg.max_hold_min and (now - p["entry_time"]).total_seconds() >= self.cfg.max_hold_min * 60:
+            self.close_pos(now, bid, "TIME")
         elif p["phase"] == "official":                      # the day limits only apply to official trades
             if self.realized + p["unrealized"] >= self.target_amt:
                 self.close_pos(now, bid, "DAY_TARGET")
@@ -638,22 +696,111 @@ class LiveEngine:
             if df.empty:
                 continue
             df = df[(df.index.date == self.day) & (df.index + BAR <= now_naive + timedelta(seconds=30))]
+            self.push_candles(s, df)
+            px = float(df["close"].iloc[-1]) if len(df) else None
             res, why = detect_setup(cfg, df)
             if res is None:
                 reasons.append(f"{s}: {why}")
                 if why != "not_enough_bars":
                     self.skip(why)
+                    self.signal(now, s, "scan", px, None, why)
                 continue
             side, score = res
+            ok, note = self.level_ok(s, side, df)
+            if not ok:
+                reasons.append(f"{s}: away_from_level ({note})")
+                self.skip("away_from_level")
+                self.signal(now, s, "scan", px, side, "away_from_level: " + note)
+                continue
             if best is None or score > best[0]:
-                best = (score, s, side)
+                best = (score, s, side, df, note)
         if best is None:
+            self.armed = None
             self.last_scan = f"VIX {vix:.2f} - no setup ({'; '.join(reasons) or 'cooldown'})"
             self.log("scan: " + self.last_scan, now, kind="scan")
             return
-        self.last_scan = f"setup in {best[1]} -> {best[2]} (trend leg {best[0]:.2f}%)"
+        score, sym, side, df, note = best
+        px = float(df["close"].iloc[-1])
+        self.signal(now, sym, "setup", px, side, f"trend leg {score:.2f}%" + (f", {note}" if note else ""))
+        if cfg.confirm_1m:
+            cons = df.tail(cfg.consol_bars)
+            self.armed = {"sym": sym, "side": side, "leg": score, "vix": vix, "armed_at": now, "checked": None,
+                          "lo": float(cons["low"].min()), "hi": float(cons["high"].max())}
+            self.last_scan = f"setup in {sym} -> {side} (trend leg {score:.2f}%), waiting for a 1-minute candle to confirm"
+            self.log("scan: " + self.last_scan, now, kind="scan")
+            return
+        self.last_scan = f"setup in {sym} -> {side} (trend leg {score:.2f}%)"
         self.log("scan: " + self.last_scan, now, kind="scan")
-        self.try_enter(now, best[1], best[2], vix, best[0])
+        self.try_enter(now, sym, side, vix, score)
+
+    def history_bars(self, sym: str) -> pd.DataFrame:
+        """5-minute candles of the last few trading days (cached for the day)."""
+        if sym not in self.hist:
+            try:
+                df = self.c.history(self.ins["spot"][sym], 5, self.day - timedelta(days=1),
+                                    self.day - timedelta(days=14))
+                days = sorted({d for d in df.index.date if d < self.day})[-self.cfg.level_days:]
+                df = df[[d in days for d in df.index.date]]
+            except Exception as e:
+                self.log(f"{sym}: could not load past candles for the level ({e})")
+                df = pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
+            self.hist[sym] = df
+        return self.hist[sym]
+
+    def level_ok(self, sym: str, side: str, df: pd.DataFrame):
+        """CE: price just above the average low of the past days + today's consolidation.
+        PE: price just below the average high. Returns (ok, short text)."""
+        if not self.cfg.use_level:
+            return True, ""
+        hist = self.history_bars(sym)
+        if hist.empty:
+            return True, "no past candles, level check skipped"
+        cons = df.tail(self.cfg.consol_bars)
+        px, band = float(df["close"].iloc[-1]), self.cfg.level_band_pct / 100
+        if side == "CE":
+            lvl = float(pd.concat([hist["low"], cons["low"]]).mean())
+            ok = lvl <= px <= lvl * (1 + band)
+        else:
+            lvl = float(pd.concat([hist["high"], cons["high"]]).mean())
+            ok = lvl * (1 - band) <= px <= lvl
+        return ok, f"level {lvl:.0f}, price {px:.0f}"
+
+    def on_tick(self, now: datetime):
+        """Once a minute: a 5-minute setup is waiting, check the latest closed 1-minute candle."""
+        a, cfg = self.armed, self.cfg
+        if a is None or self.pos is not None or self.halted or now.second < 3:
+            return
+        minute = now.replace(second=0, microsecond=0)
+        if a["checked"] == minute:
+            return
+        a["checked"] = minute
+        if not (cfg.entry_start <= now.time() <= cfg.entry_end):
+            self.armed = None
+            return
+        df = self.c.intraday(self.ins["spot"][a["sym"]], 1)
+        if df.empty:
+            return
+        end = timedelta(minutes=1)
+        df = df[(df.index.date == self.day) & (df.index + end <= now.replace(tzinfo=None) + timedelta(seconds=5))]
+        if len(df) < 2 or df.index[-1] + end <= a["armed_at"].replace(tzinfo=None):
+            return                                           # no 1-minute candle has closed since the setup
+        last, prev = df.iloc[-1], df.iloc[-2]
+        c, o, pc = float(last["close"]), float(last["open"]), float(prev["close"])
+        if a["side"] == "CE":
+            broke, confirmed = c < a["lo"], c > o and c > pc
+        else:
+            broke, confirmed = c > a["hi"], c < o and c < pc
+        if broke:
+            self.armed = None
+            self.signal(now, a["sym"], "scan", c, a["side"], "setup_failed: 1-minute close beyond the range")
+            self.log(f"setup dropped: 1-minute close {c:.2f} is beyond the consolidation range", now, kind="scan")
+            return
+        if not confirmed:
+            return
+        self.armed = None
+        self.signal(now, a["sym"], "confirm", c, a["side"], "1-minute candle confirmed")
+        self.log(f"1-minute candle confirmed {a['side']} (close {c:.2f})", now, kind="scan")
+        self.try_enter(now, a["sym"], a["side"], a["vix"], a["leg"])
 
     def try_enter(self, now: datetime, sym: str, side: str, vix: float, leg: float):
         cfg = self.cfg
@@ -735,6 +882,7 @@ class LiveEngine:
         self.log(f"{tag}ENTRY {sym} {side} {c['strike']:g} exp {c['expiry']} | {nlots} lot(s) x {c['lot']} "
                  f"@ ask {entry_fill} | TP {tp:.2f} SL {sl:.2f} | VIX {vix:.2f} leg {leg:.2f}% "
                  f"| spot {spot:.2f}", now, kind="trade")
+        self.signal(now, sym, "entry", entry_fill, side, f"{nlots} lot(s), premium {entry_fill}")
         self.push_status(now, force=True)
 
     # ---- end of day
@@ -814,6 +962,7 @@ def run(engine: LiveEngine, opts: LiveOpts):
         while True:
             now = now_ist()
             engine.on_poll(now)
+            engine.on_tick(now)
             if now >= next_scan:
                 engine.on_bar_close(now)
                 next_scan += BAR
