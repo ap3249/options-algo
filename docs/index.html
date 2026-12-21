@@ -75,6 +75,7 @@
   nav.tabs { display: flex; gap: 2px; flex-wrap: wrap; }
   nav.tabs a { padding: 8px 12px; text-decoration: none; color: var(--muted); border-bottom: 2px solid transparent; font-weight: 500; }
   nav.tabs a[aria-current="page"] { color: var(--ink); border-bottom-color: var(--accent); }
+  .clock { color: var(--muted); font-size: 13px; }
   .linkbtn { background: none; border: 0; color: var(--muted); cursor: pointer; padding: 8px; }
 
   main { padding: 24px 0 64px; }
@@ -172,9 +173,11 @@
         <a href="#today">Today</a>
         <a href="#history">History</a>
         <a href="#trades">Trades</a>
+        <a href="#chart">Chart</a>
         <a href="#filters">Why no trades</a>
         <a href="#settings">Settings</a>
       </nav>
+      <span class="clock" id="clock" title="Indian Standard Time"></span>
       <button class="linkbtn" id="signOut" type="button">Sign out</button>
     </div>
   </header>
@@ -203,12 +206,17 @@
   function shortDate(s) { return new Date(s + "T00:00:00").toLocaleDateString("en-GB", { day: "2-digit", month: "short" }); }
   function ago(ts) { var s = Math.max(0, (Date.now() - new Date(ts).getTime()) / 1000); return s < 90 ? Math.round(s) + " s ago" : s < 5400 ? Math.round(s / 60) + " min ago" : Math.round(s / 3600) + " h ago"; }
   var DEFAULT_CAPITAL = 100000;
+  function tickClock() { var el = document.getElementById("clock"); if (el) el.textContent = new Date().toLocaleTimeString("en-GB", { timeZone: "Asia/Kolkata" }) + " IST"; }
+  tickClock(); setInterval(tickClock, 1000);
+  function holdFor(t) { if (!t.entry_ts || !t.exit_ts) return "–"; var s = Math.round((new Date(t.exit_ts) - new Date(t.entry_ts)) / 1000); return s < 120 ? s + " s" : Math.round(s / 60) + " min"; }
 
   var STATE = { scanning: ["Scanning for setups", ""], in_trade: ["In a trade", "gain"], after_limit: ["After the daily limit (record only)", "warn"], stopped_for_day: ["Stopped for the day", "warn"], done: ["Finished for today", ""] };
   var DAYSTATUS = { TARGET_HIT: ["Target hit", "gain"], MAX_LOSS_HIT: ["Max loss hit", "loss"], NORMAL: ["Normal day", ""] };
   var REASONS = {
     no_trend_leg: "No clear up or down move before the pause",
     price_not_in_zone: "Price is not in the buy zone of the range",
+    against_trend: "Bigger trend points the other way",
+    away_from_level: "Price is too far from the 5-day average level",
     consolidation_range: "The pause is too wide or too tight",
     no_pullback_or_trend_broken: "No real dip or bounce, or the trend broke",
     too_quiet: "Market too quiet",
@@ -249,7 +257,7 @@
   $("#signOut").addEventListener("click", function () { if (sb) sb.auth.signOut(); });
 
   /* ---------- routing ---------- */
-  var VIEWS = { today: viewToday, history: viewHistory, trades: viewTrades, filters: viewFilters, settings: viewSettings };
+  var VIEWS = { today: viewToday, history: viewHistory, trades: viewTrades, chart: viewChart, filters: viewFilters, settings: viewSettings };
   function route() {
     var name = (location.hash || "#today").slice(1);
     if (!VIEWS[name]) name = "today";
@@ -281,6 +289,7 @@
     { h: "Lots", num: 1, v: function (t) { return esc(t.lots); } },
     { h: "Entry", num: 1, v: function (t) { return esc(num(t.entry_premium)); } },
     { h: "Exit", num: 1, v: function (t) { return esc(num(t.exit_premium)); } },
+    { h: "Held", num: 1, v: function (t) { return esc(holdFor(t)); } },
     { h: "Reason", v: function (t) { return esc(t.exit_reason); } },
     { h: "Net P&L", num: 1, cls: function (t) { return cls(t.net_pnl); }, v: function (t) { return sinr(t.net_pnl); } }
   ];
@@ -408,6 +417,53 @@
     });
   }
 
+  /* ---------- CHART ---------- */
+  var chartDay = null, chartSym = "NIFTY";
+  function viewChart() {
+    var day = chartDay || istDate();
+    return Promise.all([
+      q(sb.from("candles").select("ts,open,high,low,close").eq("trade_date", day).eq("symbol", chartSym).order("ts", { ascending: true })),
+      q(sb.from("signals").select("*").eq("trade_date", day).eq("symbol", chartSym).order("ts", { ascending: true }).limit(2000)),
+      q(sb.from("daily_summary").select("trade_date").order("trade_date", { ascending: false }).limit(30))
+    ]).then(function (res) {
+      var cs = res[0] || [], sg = res[1] || [], days = (res[2] || []).map(function (d) { return d.trade_date; });
+      if (days.indexOf(istDate()) < 0) days.unshift(istDate());
+      var head = '<div class="filters"><div><label for="cDay">Day</label><select id="cDay">' + days.map(function (d) { return '<option value="' + esc(d) + '"' + (d === day ? " selected" : "") + ">" + esc(shortDate(d)) + "</option>"; }).join("") + '</select></div>' +
+        '<div><label for="cSym">Index</label><select id="cSym"><option' + (chartSym === "NIFTY" ? " selected" : "") + '>NIFTY</option><option' + (chartSym === "SENSEX" ? " selected" : "") + '>SENSEX</option></select></div></div>';
+      var body;
+      if (!cs.length) body = '<div class="tablewrap"><div class="empty">No candles saved for this day. The bot saves them while it runs (run supabase/migration_002.sql once if you have not).</div></div>';
+      else {
+        var W = 900, H = 320, L = 52, R = 12, T = 12, B = 28, n = cs.length;
+        var lo = Math.min.apply(null, cs.map(function (c) { return Number(c.low); })), hi = Math.max.apply(null, cs.map(function (c) { return Number(c.high); }));
+        var pad = (hi - lo) * 0.05 || 1; lo -= pad; hi += pad;
+        var t0 = new Date(cs[0].ts).getTime(), t1 = new Date(cs[n - 1].ts).getTime() + 300000;
+        var x = function (t) { return L + (new Date(t).getTime() - t0) / (t1 - t0) * (W - L - R); }, y = function (v) { return T + (hi - v) / (hi - lo) * (H - T - B); };
+        var bw = Math.max(2, (W - L - R) / n * 0.6), svg = '<svg class="chart" viewBox="0 0 ' + W + " " + H + '" role="img" aria-label="Index candles with setup and trade points">';
+        [lo + pad, (lo + hi) / 2, hi - pad].forEach(function (v) { svg += '<line x1="' + L + '" x2="' + (W - R) + '" y1="' + y(v) + '" y2="' + y(v) + '" stroke="var(--rule)" stroke-dasharray="3 4"/><text x="' + (L - 6) + '" y="' + (y(v) + 4) + '" text-anchor="end" font-size="11" fill="var(--muted)">' + v.toFixed(0) + "</text>"; });
+        cs.forEach(function (c) {
+          var up = Number(c.close) >= Number(c.open), col = up ? "var(--gain)" : "var(--loss)", cx = x(c.ts) + (W - L - R) / n / 2;
+          svg += '<line x1="' + cx + '" x2="' + cx + '" y1="' + y(Number(c.high)) + '" y2="' + y(Number(c.low)) + '" stroke="' + col + '"/><rect x="' + (cx - bw / 2) + '" y="' + y(Math.max(Number(c.open), Number(c.close))) + '" width="' + bw + '" height="' + Math.max(1, Math.abs(y(Number(c.open)) - y(Number(c.close)))) + '" fill="' + col + '"/>';
+        });
+        sg.forEach(function (g) {
+          if (g.price == null) return;
+          var gx = x(g.ts), gy = y(Number(g.price)), tip = "<title>" + esc(hm(g.ts) + " " + g.kind + (g.side ? " " + g.side : "") + ": " + (g.note || "")) + "</title>";
+          if (g.kind === "scan") svg += '<circle cx="' + gx + '" cy="' + gy + '" r="2.2" fill="var(--muted)" opacity=".55">' + tip + "</circle>";
+          else if (g.kind === "setup") svg += '<path d="M' + gx + " " + (gy - 7) + " l6 7 l-6 7 l-6 -7z\" fill=\"var(--warn)\">" + tip + "</path>";
+          else if (g.kind === "confirm") svg += '<circle cx="' + gx + '" cy="' + gy + '" r="5" fill="none" stroke="var(--accent)" stroke-width="2">' + tip + "</circle>";
+          else if (g.kind === "entry") svg += '<path d="M' + gx + " " + (gy - 9) + " l7 14 h-14z\" fill=\"" + (g.side === "PE" ? "var(--loss)" : "var(--gain)") + '" stroke="var(--ink)">' + tip + "</path>";
+          else if (g.kind === "exit") svg += '<path d="M' + (gx - 5) + " " + (gy - 5) + " l10 10 m0 -10 l-10 10\" stroke=\"var(--ink)\" stroke-width=\"2.5\">" + tip + "</path>";
+        });
+        svg += '<text x="' + L + '" y="' + (H - 8) + '" font-size="11" fill="var(--muted)">' + esc(hm(cs[0].ts).slice(0, 5)) + '</text><text x="' + (W - R) + '" y="' + (H - 8) + '" text-anchor="end" font-size="11" fill="var(--muted)">' + esc(hm(cs[n - 1].ts).slice(0, 5)) + "</text></svg>";
+        var why = {}; sg.filter(function (g) { return g.kind === "scan"; }).forEach(function (g) { var k = String(g.note || "").split(":")[0]; why[k] = (why[k] || 0) + 1; });
+        body = '<div class="card">' + svg + '<div class="legend"><span>Grey dot: scan, no setup (hover for the reason)</span><span>Yellow diamond: setup found</span><span>Ring: 1-minute confirmation</span><span>Triangle: entry (green CE, red PE)</span><span>Cross: exit</span></div></div>' +
+          '<div class="card" style="margin-top:16px"><h2 class="sec">Why scans found nothing</h2>' + (Object.keys(why).length ? Object.keys(why).sort(function (a, b) { return why[b] - why[a]; }).map(function (k) { return '<div class="barrow"><span>' + esc(REASONS[k] || k) + '</span><div class="track"><div class="fill" style="width:' + (why[k] / Math.max.apply(null, Object.keys(why).map(function (z) { return why[z]; })) * 100) + '%"></div></div><span class="count">' + why[k] + "</span></div>"; }).join("") : '<p class="note">No rejected scans saved for this day.</p>') + "</div>";
+      }
+      viewEl.innerHTML = '<div class="stack">' + head + body + "</div>";
+      $("#cDay").addEventListener("change", function () { chartDay = this.value; route(); });
+      $("#cSym").addEventListener("change", function () { chartSym = this.value; route(); });
+    });
+  }
+
   /* ---------- WHY NO TRADES ---------- */
   function viewFilters() {
     return q(sb.from("daily_summary").select("trade_date,skips").order("trade_date", { ascending: false }).limit(60)).then(function (rows) {
@@ -427,6 +483,9 @@
     ["daily_target_pct", "Daily target (%)", "number", "Official P&L stops here (the trades after it are marked)."],
     ["daily_max_loss_pct", "Daily max loss (%)", "number", "Same, on the loss side."],
     ["max_trades_per_day", "Official trades per day", "number", ""],
+    ["cooldown_bars", "Wait after an exit (5-min bars)", "number", "3 = 15 minutes."],
+    ["max_hold_min", "Maximum holding time (min)", "number", "Exit if the target is not reached by then. 0 = off."],
+    ["level_band_pct", "Distance from the 5-day level (%)", "number", "Buy only this close to the average low (CE) or average high (PE)."],
     ["max_shadow_trades", "After-limit trades per day", "number", "Cap for the record-only trades."],
     ["tp_pct", "Take profit (% of option price)", "number", ""],
     ["sl_pct", "Stop loss (% of option price)", "number", ""],
@@ -446,6 +505,8 @@
       var syms = d.symbols || ["NIFTY"];
       var html = '<form id="sform" class="card"><div class="check"><input type="checkbox" id="s_enabled" ' + (d.enabled === false ? "" : "checked") + '><label for="s_enabled" style="margin:0">Trading enabled<span class="help">Turn off to skip the next runs (they exit straight away).</span></label></div>' +
         '<div class="check"><input type="checkbox" id="s_cont" ' + (d.continue_after_limit === false ? "" : "checked") + '><label for="s_cont" style="margin:0">Keep paper trading after the daily limit<span class="help">The trades are saved and marked "after limit". Official P&amp;L stays frozen.</span></label></div>' +
+        '<div class="check"><input type="checkbox" id="s_confirm" ' + (d.confirm_1m === false ? "" : "checked") + '><label for="s_confirm" style="margin:0">Confirm entries on the 1-minute chart<span class="help">The setup is found on 5-minute candles; the buy waits for a 1-minute candle in the trade direction.</span></label></div>' +
+        '<div class="check"><input type="checkbox" id="s_level" ' + (d.use_level === false ? "" : "checked") + '><label for="s_level" style="margin:0">Use the 5-day average level<span class="help">CE only just above the average low of the last 5 days and today\'s pause; PE only just below the average high.</span></label></div>' +
         '<div class="check"><span style="min-width:90px">Instruments</span><label style="margin:0;font-weight:400"><input type="checkbox" id="s_nifty" ' + (syms.indexOf("NIFTY") > -1 ? "checked" : "") + '> Nifty</label><label style="margin:0 0 0 14px;font-weight:400"><input type="checkbox" id="s_sensex" ' + (syms.indexOf("SENSEX") > -1 ? "checked" : "") + '> Sensex</label></div>' +
         '<div class="fields">' + FIELDS.map(function (f) { var v = d[f[0]]; return '<div class="field"><label for="s_' + f[0] + '">' + esc(f[1]) + '</label><input id="s_' + f[0] + '" type="' + f[2] + '"' + (f[2] === "number" ? ' step="any"' : "") + ' value="' + esc(v == null ? "" : v) + '"><div class="help">' + esc(f[3]) + "</div></div>"; }).join("") + "</div>" +
         '<div class="actions"><button class="btn" id="saveBtn" type="submit">Save settings</button><span id="saveMsg" role="status"></span></div>' +
@@ -455,7 +516,7 @@
       $("#sform").addEventListener("submit", function (e) {
         e.preventDefault();
         var data = Object.assign({}, d);
-        data.enabled = $("#s_enabled").checked; data.continue_after_limit = $("#s_cont").checked;
+        data.enabled = $("#s_enabled").checked; data.confirm_1m = $("#s_confirm").checked; data.use_level = $("#s_level").checked; data.continue_after_limit = $("#s_cont").checked;
         data.symbols = [$("#s_nifty").checked ? "NIFTY" : null, $("#s_sensex").checked ? "SENSEX" : null].filter(Boolean);
         var bad = null;
         FIELDS.forEach(function (f) { var raw = $("#s_" + f[0]).value; if (raw === "") return; if (f[2] === "number") { var n = Number(raw); if (isNaN(n)) bad = f[1]; else data[f[0]] = n; } else data[f[0]] = raw; });
