@@ -109,7 +109,7 @@ class Config:
     fall_min_pct: float = 0.20          # the box must already sit this far beyond the day's open, in trend direction
     # "premium" mode: all in % of the OPTION premium (box_bars, box_drift_max, box_entry_zone apply too)
     opt_fall_min_pct: float = 6.0       # premium must fall at least this much from its recent high to the box top
-    opt_swing_pct: float = 2.0          # a turn of this size marks where the latest fall started (its swing high)
+    opt_swing_pct: float = 3.0          # a rise/fall of this size counts as a turn; the fall is measured from the latest high
     opt_box_min_range_pct: float = 0.8  # premium box narrower than this: dead
     opt_box_max_range_pct: float = 8.0  # wider than this: not a consolidation
     trend_min_move_pct: float = 0.15    # price must be at least this far from the day's open
@@ -828,7 +828,7 @@ class LiveEngine:
             rng = float(((win["high"] - win["low"]) / win["close"] * 100).median())
             ok = self.cfg.bar_range_min_pct <= rng <= self.cfg.bar_range_max_pct
             self.quiet_ok[s] = ok
-            if not ok:
+            if not ok and self.cfg.entry_mode != "premium":
                 self.log(f"{s}: 5-minute range {rng:.3f}% outside limits, entries paused", now, kind="scan")
             if s not in self.trend and now.time() >= self.cfg.entry_start:
                 self.decide_trend(now, s, df)
@@ -877,16 +877,32 @@ class LiveEngine:
         return True, f"Box {lo:.0f}-{hi:.0f}, price is in the cheapest zone", box
 
     def swing_high(self, before: list, hi: float, lo: float) -> float:
-        """High where the latest fall into the box started: walk back from the box until the fall's start."""
-        turn, peak = self.cfg.opt_swing_pct / 100, hi
-        for b in reversed(before):
-            peak = max(peak, b[2])
-            if peak > hi * (1 + turn):
-                if b[3] <= peak * (1 - turn):               # price was lower before this high: found it
-                    break
-            elif b[3] < lo * (1 - self.cfg.opt_fall_min_pct / 100):
-                break                                       # price came up from below: this is not a fall
-        return peak
+        """High where the LATEST fall into the box started. A later rise above the box, then a fall, replaces it.
+        Small moves inside the box's own height are part of the consolidation, not a new fall."""
+        turn = self.cfg.opt_swing_pct / 100
+        highs = []                                          # [swing high, lowest price after it]
+        rising, peak, trough = True, before[0][2], before[0][3]
+        for b in before[1:]:
+            high, low = b[2], b[3]
+            if rising:
+                peak = max(peak, high)
+                if low <= peak * (1 - turn):
+                    rising, trough = False, low
+                    highs.append([peak, low])
+            else:
+                trough = min(trough, low)
+                highs[-1][1] = trough
+                if high >= trough * (1 + turn):
+                    rising, peak = True, high
+        if rising:
+            highs.append([peak, peak])
+        low_since = float("inf")
+        for top, bottom in reversed(highs):
+            low_since = min(low_since, bottom)
+            if top > hi * (1 + turn):
+                came_from_below = low_since < lo * (1 - self.cfg.opt_fall_min_pct / 100)
+                return hi if came_from_below else top
+        return hi
 
     # ---- "premium" mode: the option itself must fall first, then consolidate
     def premium_signal(self, key: str, px: float):
@@ -1001,7 +1017,8 @@ class LiveEngine:
         if time.time() - self.last_think < self.cfg.think_every_sec:
             return
         self.last_think = time.time()
-        self.log(f"{sym} watching for {side}: {note} | LTP {px:.2f}", now, kind="think",
+        idx = "" if self.cfg.entry_mode == "premium" else f" | LTP {px:.2f}"
+        self.log(f"{sym} watching for {side}: {note}{idx}", now, kind="think",
                  meta={"price": round(px, 2), "box": box})
         if box and self.cfg.entry_mode == "consolidation":     # the dashboard chart is in index points
             self.signal(now, sym, "box", px, side, note, meta=box)
@@ -1084,7 +1101,7 @@ class LiveEngine:
                     self.skip("pullback_too_deep")
                     continue
                 what = "pullback over"
-            if not self.quiet_ok.get(sym, False):
+            if cfg.entry_mode != "premium" and not self.quiet_ok.get(sym, False):   # index range filter
                 self.skip("bar_range")
                 continue
             vq = self.c.quotes([self.ins["vix"]]).get(self.ins["vix"])
