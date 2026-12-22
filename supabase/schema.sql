@@ -168,3 +168,7 @@ drop policy if exists "signed-in read" on candles;
 drop policy if exists "signed-in read" on signals;
 create policy "signed-in read" on candles for select to authenticated using (true);
 create policy "signed-in read" on signals for select to authenticated using (true);
+
+-- ---------------------------------------------------------------- details column (see migration_003.sql)
+alter table events  add column if not exists meta jsonb;
+alter table signals add column if not exists meta jsonb;

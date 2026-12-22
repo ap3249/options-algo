@@ -4,7 +4,7 @@ Live **paper trading** of an index-options strategy (Nifty, optionally Sensex).
 No real orders are ever placed. The bot only reads market data from Upstox.
 
 ```
-GitHub Actions (starts ~09:35 IST, Mon-Fri)
+GitHub Actions (starts ~10:00 IST: Nifty on Mon and Tue, Sensex on Thu and Fri)
       |  runs bot/options_live.py
       v
 Upstox market data  --->  bot  --->  Supabase (trades, log, status, daily summary)
@@ -55,6 +55,9 @@ Upstox market data  --->  bot  --->  Supabase (trades, log, status, daily summar
    your code (not your secrets, and not your numbers: those are in Supabase).
 2. **Settings -> Secrets and variables -> Actions -> New repository secret**. Add three secrets:
    `UPSTOX_ACCESS_TOKEN`, `SUPABASE_URL`, `SUPABASE_SERVICE_KEY`.
+   Optional fourth secret: `GROQ_API_KEY` (free key from console.groq.com). With it the AI reads the first hour and decides
+   the day trend; without it the bot uses the number rules and says so in the activity log.
+   Also run `supabase/migration_003.sql` once in the SQL Editor (it adds the details the dashboard shows).
 3. **Settings -> Pages**: Source = "Deploy from a branch", Branch = `main`, folder = `/docs`. Save.
 4. Edit `docs/config.js`: put in your Supabase URL, the **public** key and `your-username/your-repo`.
    Commit. The dashboard appears at `https://your-username.github.io/your-repo/`.
@@ -71,7 +74,7 @@ If something says `NO QUOTE`, send me that log.
 
 ### 5. First real run
 
-Do nothing: the schedule starts it around 09:35 IST. To start by hand: **Actions -> paper-trade -> Run workflow**.
+Do nothing: the schedule starts it around 10:00 IST (Nifty Mon/Tue, Sensex Thu/Fri, nothing on Wednesday). To start by hand: **Actions -> paper-trade -> Run workflow**.
 Open the dashboard and watch the **Today** tab.
 
 ## Every day

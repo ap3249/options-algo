@@ -141,6 +141,29 @@
   svg.chart { width: 100%; height: auto; display: block; }
   .legend { display: flex; gap: 18px; font-size: 13px; color: var(--muted); margin-top: 6px; flex-wrap: wrap; }
   .legend i { display: inline-block; width: 14px; height: 3px; vertical-align: middle; margin-right: 6px; }
+  /* clickable log, chips, snapshot window */
+  .ev.clickable { cursor: pointer; } .ev.clickable:hover, .ev.clickable:focus-visible { background: var(--bg); }
+  .ev.think .msg { color: var(--muted); } .ev.ai .msg { color: var(--accent); font-weight: 500; }
+  .ev { grid-template-columns: 64px 1fr; }
+  .tag { display: inline-block; font-size: 11px; padding: 0 7px; border-radius: 99px; background: var(--neutral-bg); color: var(--muted); margin-right: 6px; font-weight: 500; }
+  .tag.ai { background: var(--gain-bg); color: var(--gain); } .tag.trade { background: var(--warn-bg); color: var(--warn); }
+  .chips { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+  .chip { border: 1px solid var(--rule); background: var(--surface); padding: 5px 12px; border-radius: 99px; cursor: pointer; font-size: 13px; }
+  .chip[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+  .modal { position: fixed; inset: 0; background: rgba(0,0,0,.55); display: flex; align-items: flex-start; justify-content: center; padding: 20px 12px; overflow: auto; z-index: 10; }
+  .modal-card { background: var(--surface); border: 1px solid var(--rule); width: 100%; max-width: 980px; padding: 18px; }
+  .modal-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
+  .modal-head h3 { font-size: 16px; margin-right: auto; }
+  .btn.small { padding: 5px 12px; font-size: 13px; }
+  .kv { display: grid; grid-template-columns: auto 1fr; gap: 2px 14px; font-size: 13px; margin: 8px 0 0; }
+  .kv dt { color: var(--muted); } .kv dd { margin: 0; }
+  .conf { height: 6px; background: var(--neutral-bg); border-radius: 3px; overflow: hidden; margin: 6px 0 10px; max-width: 320px; }
+  .conf i { display: block; height: 100%; background: var(--accent); }
+  .quote { border-left: 3px solid var(--accent); padding: 4px 12px; margin: 12px 0; overflow-wrap: anywhere; }
+  .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  .twocol { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); margin-top: 14px; }
+  .mk { cursor: pointer; }
+  .sw { display: inline-block; width: 12px; height: 12px; vertical-align: -1px; margin-right: 6px; border-radius: 2px; }
   footer { padding: 24px 0 40px; color: var(--muted); font-size: 12px; }
 
   @media (max-width: 640px) {
@@ -185,6 +208,18 @@
   <footer><div class="wrap">All figures are simulated with live prices. Fills use the real bid and ask. Charges and taxes are included.</div></footer>
 </div>
 
+<div class="modal" id="modal" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="mTitle">
+    <div class="modal-head">
+      <h3 id="mTitle">What the bot saw</h3>
+      <button class="btn ghost small" id="mPrev" type="button">◀ Earlier</button>
+      <button class="btn ghost small" id="mNext" type="button">Later ▶</button>
+      <button class="btn small" id="mClose" type="button">Close</button>
+    </div>
+    <div id="mBody"></div>
+  </div>
+</div>
+
 <script src="config.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
 <script>
@@ -215,6 +250,8 @@
   var REASONS = {
     no_trend_leg: "No clear up or down move before the pause",
     price_not_in_zone: "Price is not in the buy zone of the range",
+    no_day_trend: "No clear trend in the first hour, so no trades today",
+    against_day_trend: "Setup goes against the day trend",
     against_trend: "Bigger trend points the other way",
     away_from_level: "Price is too far from the 5-day average level",
     consolidation_range: "The pause is too wide or too tight",
@@ -226,6 +263,8 @@
     option_volume_low: "Option volume too low",
     target_does_not_cover_charges: "2% target would not cover charges",
     no_contracts: "No option contracts found",
+    bar_range: "5-minute candles too quiet or too wild",
+    pullback_too_deep: "Pullback went too deep",
     capital_or_loss_budget_too_small: "Not enough capital for one lot"
   };
   function phaseBadge(p) { return p === "after_limit" ? '<span class="pill warn">After limit</span>' : '<span class="pill">Official</span>'; }
@@ -314,21 +353,215 @@
   }
   function getCapital() { return q(sb.from("settings").select("data").eq("id", 1).maybeSingle()).then(function (d) { return num(d && d.data && d.data.capital) || DEFAULT_CAPITAL; }); }
 
+  /* ---------- what the bot reads: data, chart, snapshot window ---------- */
+  function hhmm(t) { return new Date(t).toLocaleTimeString("en-GB", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit" }); }
+  function px2(n) { return Number(n).toLocaleString("en-IN", { maximumFractionDigits: 2 }); }
+  function loadDay(day) {
+    var from = day + "T00:00:00+05:30", to = day + "T23:59:59+05:30", noMeta = false;
+    function evq(cols) { return q(sb.from("events").select(cols).gte("ts", from).lte("ts", to).order("ts", { ascending: true }).limit(3000)); }
+    function sgq(cols) { return q(sb.from("signals").select(cols).eq("trade_date", day).order("ts", { ascending: true }).limit(3000)); }
+    return Promise.all([
+      q(sb.from("candles").select("symbol,ts,open,high,low,close").eq("trade_date", day).order("ts", { ascending: true }).limit(1000)),
+      evq("ts,kind,message,meta").catch(function () { noMeta = true; return evq("ts,kind,message"); }),
+      sgq("ts,symbol,kind,side,price,note,meta").catch(function () { noMeta = true; return sgq("ts,symbol,kind,side,price,note"); })
+    ]).then(function (r) {
+      var D = { day: day, candles: r[0] || [], events: r[1] || [], signals: r[2] || [], noMeta: noMeta };
+      D.candles.forEach(function (c) { c.t = new Date(c.ts).getTime(); c.open = +c.open; c.high = +c.high; c.low = +c.low; c.close = +c.close; });
+      D.events.forEach(function (e) { e.t = new Date(e.ts).getTime(); e.meta = e.meta || null; });
+      D.signals.forEach(function (g) { g.t = new Date(g.ts).getTime(); g.meta = g.meta || null; });
+      D.trail = D.events.filter(function (e) { return e.kind !== "trade" && e.meta && e.meta.price != null && e.meta.sym == null; })
+        .map(function (e) { return { t: e.t, p: Number(e.meta.price) }; });
+      var tr = D.signals.filter(function (g) { return g.kind === "trend"; });
+      D.trend = tr.length ? tr[tr.length - 1] : null;
+      D.boxes = D.signals.filter(function (g) { return g.kind === "box" && g.meta && g.meta.hi != null; });
+      D.inval = D.signals.filter(function (g) { return g.kind === "invalidated"; });
+      return D;
+    });
+  }
+  function idxAt(D, t) {
+    var best = null, bd = 90000;
+    D.trail.forEach(function (p) { var d = Math.abs(p.t - t); if (d < bd) { bd = d; best = p.p; } });
+    if (best != null) return best;
+    var c = null; D.candles.forEach(function (k) { if (k.t <= t) c = k; });
+    return c ? c.close : null;
+  }
+  function boxAt(D, t, maxAge) { var b = null; D.boxes.forEach(function (g) { if (g.t <= t && t - g.t <= maxAge) b = g; }); return b; }
+  function noMetaBanner(D) { return D.noMeta ? '<div class="banner">The bot\'s thinking, the AI verdict and the box need one more database step: run <code>supabase/migration_003.sql</code> once in the Supabase SQL Editor. Until then only the candles and trades show.</div>' : ""; }
+
+  /* the chart the bot reads: 5-minute candles + live price trail + AI window and levels + 30-second box + trades */
+  function snapChart(D, o) {
+    o = o || {};
+    var until = o.until || null, W = 900, H = o.h || 300, L = 58, R = 14, T = 14, B = 26;
+    var cs = D.candles.filter(function (c) { return until == null || c.t + 300000 <= until + 30000; });
+    if (!cs.length) return '<div class="empty">No candles saved for this day yet. The bot saves one every 5 minutes while it runs.</div>';
+    var t1 = Math.max(cs[cs.length - 1].t + 300000, until || 0) + (until ? 120000 : 0), t0 = o.from != null ? o.from : cs[0].t;
+    if (o.spanMin) t0 = Math.max(cs[0].t, t1 - o.spanMin * 60000);
+    var vis = cs.filter(function (c) { return c.t + 300000 > t0; });
+    var trail = D.trail.filter(function (p) { return p.t >= t0 && (until == null || p.t <= until + 1000); });
+    var tr = D.trend && (until == null || until >= D.trend.t - 1000) ? D.trend : null, m = (tr && tr.meta) || {}, ai = m.ai || null, box = o.box || null;
+    var ys = []; vis.forEach(function (c) { ys.push(c.high, c.low); }); trail.forEach(function (p) { ys.push(p.p); });
+    if (box) ys.push(box.hi, box.lo);
+    var dmin = Math.min.apply(null, ys), dmax = Math.max.apply(null, ys), span = Math.max(dmax - dmin, 1);
+    var inval = (m.invalidation != null ? m.invalidation : ai && ai.invalidation);
+    if (inval != null && Math.abs(inval - (inval > dmax ? dmax : dmin)) < span * 0.5) ys.push(inval);
+    var lo = Math.min.apply(null, ys), hi = Math.max.apply(null, ys), pad = (hi - lo) * 0.06 || 1; lo -= pad; hi += pad;
+    var x = function (t) { return L + (t - t0) / (t1 - t0) * (W - L - R); }, y = function (v) { return T + (hi - v) / (hi - lo) * (H - T - B); };
+    var s = '<svg class="chart" viewBox="0 0 ' + W + " " + H + '" role="img" aria-label="Index chart the bot is reading">';
+    if (m.window) {                                           // the candles the AI was shown
+      var wa = Math.max(Date.parse(m.window[0]), t0), wb = Math.min(Date.parse(m.window[1]), t1);
+      if (wb > wa) s += '<rect x="' + x(wa) + '" y="' + T + '" width="' + (x(wb) - x(wa)) + '" height="' + (H - T - B) + '" fill="var(--accent)" opacity=".07"/><text x="' + (x(wa) + 6) + '" y="' + (T + 12) + '" font-size="11" fill="var(--accent)">AI read these candles</text>';
+    }
+    for (var k = 0; k <= 4; k++) { var v = lo + (hi - lo) * k / 4; s += '<line x1="' + L + '" x2="' + (W - R) + '" y1="' + y(v) + '" y2="' + y(v) + '" stroke="var(--rule)" stroke-dasharray="3 4"/><text x="' + (L - 6) + '" y="' + (y(v) + 4) + '" text-anchor="end" font-size="11" fill="var(--muted)">' + v.toFixed(0) + "</text>"; }
+    var step = (t1 - t0) > 4 * 3600000 ? 3600000 : (t1 - t0) > 100 * 60000 ? 1800000 : 900000;
+    for (var tk = Math.ceil(t0 / step) * step; tk < t1; tk += step) s += '<text x="' + x(tk) + '" y="' + (H - 8) + '" text-anchor="middle" font-size="11" fill="var(--muted)">' + hhmm(tk) + "</text>";
+    var open0 = D.candles[0].open;
+    s += '<line x1="' + L + '" x2="' + (W - R) + '" y1="' + y(open0) + '" y2="' + y(open0) + '" stroke="var(--muted)" stroke-dasharray="2 5"/><text x="' + (L + 6) + '" y="' + (y(open0) - 4) + '" font-size="11" fill="var(--muted)">day open ' + px2(open0) + "</text>";
+    var bw = Math.max(2, (W - L - R) / ((t1 - t0) / 300000) * 0.62);
+    vis.forEach(function (c) {
+      var up = c.close >= c.open, col = up ? "var(--gain)" : "var(--loss)", cx = x(c.t + 150000);
+      s += '<line x1="' + cx + '" x2="' + cx + '" y1="' + y(c.high) + '" y2="' + y(c.low) + '" stroke="' + col + '"/><rect x="' + (cx - bw / 2) + '" y="' + y(Math.max(c.open, c.close)) + '" width="' + bw + '" height="' + Math.max(1, Math.abs(y(c.open) - y(c.close))) + '" fill="' + col + '"/>';
+    });
+    if (ai) {
+      [["support", ai.support, "var(--gain)", "3 4", "support"], ["resistance", ai.resistance, "var(--loss)", "3 4", "resistance"]].forEach(function (l) {
+        if (l[1] != null && l[1] > lo && l[1] < hi) s += '<line x1="' + L + '" x2="' + (W - R) + '" y1="' + y(l[1]) + '" y2="' + y(l[1]) + '" stroke="' + l[2] + '" stroke-dasharray="' + l[3] + '" opacity=".8"/><text x="' + (W - R) + '" y="' + (y(l[1]) - 4) + '" text-anchor="end" font-size="11" fill="' + l[2] + '">AI ' + l[4] + " " + px2(l[1]) + "</text>";
+      });
+    }
+    if (inval != null && inval > lo && inval < hi) s += '<line x1="' + L + '" x2="' + (W - R) + '" y1="' + y(inval) + '" y2="' + y(inval) + '" stroke="var(--warn)" stroke-width="1.8" stroke-dasharray="7 4"/><text x="' + (W - R) + '" y="' + (y(inval) - 4) + '" text-anchor="end" font-size="11" font-weight="600" fill="var(--warn)">AI invalidation ' + px2(inval) + "</text>";
+    if (box) {
+      var bx0 = x(Date.parse(box.t0)), bx1 = x(Date.parse(box.t1)), zone = 0.25, zh = (box.hi - box.lo) * zone;
+      var zy0 = o.side === "PE" ? y(box.hi) : y(box.lo + zh), zy1 = o.side === "PE" ? y(box.hi - zh) : y(box.lo);
+      s += '<rect x="' + bx0 + '" y="' + y(box.hi) + '" width="' + Math.max(3, bx1 - bx0) + '" height="' + Math.max(2, y(box.lo) - y(box.hi)) + '" fill="var(--warn)" opacity=".16" stroke="var(--warn)" stroke-dasharray="4 3"/>' +
+        '<rect x="' + bx0 + '" y="' + Math.min(zy0, zy1) + '" width="' + Math.max(3, bx1 - bx0) + '" height="' + Math.max(2, Math.abs(zy1 - zy0)) + '" fill="var(--accent)" opacity=".35"/>' +
+        '<text x="' + (bx0 > W - 190 ? bx1 : bx0) + '" y="' + (y(box.hi) - 5) + '" text-anchor="' + (bx0 > W - 190 ? "end" : "start") + '" font-size="11" fill="var(--warn)">30-second box ' + Number(box.range_pct).toFixed(3) + "%</text>" +
+        (bx1 > W - 80 ? '<text x="' + (bx0 - 5) + '" y="' + ((zy0 + zy1) / 2 + 4) + '" text-anchor="end" font-size="11" fill="var(--accent)">buy zone</text>' : '<text x="' + (Math.max(bx1, bx0 + 4) + 5) + '" y="' + ((zy0 + zy1) / 2 + 4) + '" font-size="11" fill="var(--accent)">buy zone</text>');
+    }
+    if (trail.length) s += '<polyline fill="none" stroke="var(--ink)" stroke-width="1.6" stroke-linejoin="round" opacity=".85" points="' + trail.map(function (p) { return x(p.t).toFixed(1) + "," + y(p.p).toFixed(1); }).join(" ") + '"/>';
+    (o.markers || []).forEach(function (mk) {
+      if (mk.p == null || mk.t < t0 || mk.t > t1) return;
+      var gx = x(mk.t), gy = y(mk.p), tip = "<title>" + esc(hhmm(mk.t) + " " + mk.label) + "</title>", col = mk.side === "PE" ? "var(--loss)" : "var(--gain)", a = ' class="mk" data-i="' + mk.i + '" tabindex="0" role="button" aria-label="' + esc(mk.label) + '"';
+      if (mk.type === "entry") s += "<g" + a + '><path d="M' + gx + " " + (gy - 10) + " l8 15 h-16z\" fill=\"" + col + '" stroke="var(--ink)"/>' + tip + "</g>";
+      else if (mk.type === "exit") s += "<g" + a + '><path d="M' + (gx - 6) + " " + (gy - 6) + " l12 12 m0 -12 l-12 12\" stroke=\"var(--ink)\" stroke-width=\"2.6\"/>" + tip + "</g>";
+      else if (mk.type === "trend") s += "<g" + a + '><path d="M' + gx + " " + (gy - 9) + " l8 9 l-8 9 l-8 -9z\" fill=\"var(--accent)\" stroke=\"var(--ink)\"/>" + tip + "</g>";
+      else s += "<g" + a + '><circle cx="' + gx + '" cy="' + gy + '" r="7" fill="var(--warn)" stroke="var(--ink)"/><text x="' + gx + '" y="' + (gy + 4) + '" text-anchor="middle" font-size="11" font-weight="700">!</text>' + tip + "</g>";
+    });
+    if (o.focus && o.focus.p != null) {
+      var fx = x(o.focus.t), fy = y(o.focus.p);
+      s += '<line x1="' + fx + '" x2="' + fx + '" y1="' + T + '" y2="' + (H - B) + '" stroke="var(--accent)" stroke-dasharray="2 3"/><circle cx="' + fx + '" cy="' + fy + '" r="5.5" fill="var(--accent)" stroke="var(--surface)" stroke-width="2"/><text x="' + fx + '" y="' + (T + 10) + '" text-anchor="' + (fx > W - 90 ? "end" : "start") + '" font-size="11" font-weight="600" fill="var(--accent)">' + (fx > W - 90 ? "" : " ") + hhmm(o.focus.t) + " · " + px2(o.focus.p) + "</text>";
+    }
+    s += "</svg>";
+    var lg = '<span><i class="sw" style="background:var(--gain)"></i>5-minute candles</span>' + (trail.length ? '<span><i class="sw" style="background:var(--ink)"></i>live price (sampled)</span>' : "") +
+      (m.window ? '<span><i class="sw" style="background:var(--accent);opacity:.25"></i>candles the AI read</span>' : "") + (box ? '<span><i class="sw" style="background:var(--warn);opacity:.5"></i>30-second box</span><span><i class="sw" style="background:var(--accent);opacity:.5"></i>buy zone</span>' : "") +
+      (ai ? '<span>dashed lines: AI support, resistance, invalidation</span>' : "") + ((o.markers || []).length ? "<span>▲ entry · ✕ exit · ◆ trend locked · ! invalidated</span>" : "");
+    return s + '<div class="legend">' + lg + "</div>";
+  }
+  function chartMarkers(D, until) {
+    var out = [];
+    D.events.forEach(function (e, i) {
+      if (until != null && e.t > until) return;
+      var mm = e.meta || {};
+      if (e.kind === "trade" && /ENTRY/.test(e.message)) out.push({ t: e.t, p: mm.spot != null ? Number(mm.spot) : idxAt(D, e.t), type: "entry", side: mm.side, i: i, label: "Entry " + (mm.side || "") });
+      else if (e.kind === "trade" && /EXIT/.test(e.message)) out.push({ t: e.t, p: idxAt(D, e.t), type: "exit", side: mm.side, i: i, label: "Exit " + (mm.reason || "") });
+      else if (e.kind === "ai" && mm.level != null) out.push({ t: e.t, p: idxAt(D, e.t), type: "inval", i: i, label: "AI invalidation crossed" });
+      else if (e.kind === "scan" && mm.source) out.push({ t: e.t, p: mm.last != null ? Number(mm.last) : idxAt(D, e.t), type: "trend", i: i, label: "Day trend locked" });
+    });
+    return out;
+  }
+
+  /* ---------- trend card + activity log (clickable) ---------- */
+  function trendCard(D) {
+    var g = D.trend;
+    if (!g) return '<div class="card"><div class="row"><span class="pill">Day trend not decided yet</span></div><p class="note" style="margin-top:8px">The bot reads the first hour (09:15 to 10:15 IST) once, asks the AI which way the day is going, and then trades only that way: calls on an up day, puts on a down day. Until then it just collects candles.</p></div>';
+    var m = g.meta || {}, ai = m.ai, side = g.side;
+    var pill = side === "CE" ? '<span class="pill gain">UP day: calls (CE) only</span>' : side === "PE" ? '<span class="pill loss">DOWN day: puts (PE) only</span>' : '<span class="pill warn">Unclear: no trades today</span>';
+    var h = '<div class="card"><div class="row">' + pill + '<span class="note">Locked at ' + esc(hhmm(g.t)) + (m.source ? " · decided by " + esc(m.source) : "") + "</span></div>";
+    if (ai) {
+      h += '<div style="margin-top:12px"><div class="row"><strong>AI read: ' + esc(ai.trend) + '</strong><span class="note">' + esc(ai.confidence) + '% sure</span></div><div class="conf"><i style="width:' + Math.max(0, Math.min(100, Number(ai.confidence))) + '%"></i></div><p>' + esc(ai.reason) + "</p>" +
+        '<dl class="kv"><dt>Support</dt><dd>' + esc(ai.support == null ? "–" : px2(ai.support)) + "</dd><dt>Resistance</dt><dd>" + esc(ai.resistance == null ? "–" : px2(ai.resistance)) + "</dd><dt>Invalidation</dt><dd>" + esc(ai.invalidation == null ? "–" : px2(ai.invalidation)) + " <span class=\"note\">if the index crosses this, the call is wrong and entries stop</span></dd>" +
+        "<dt>Rules said</dt><dd>" + esc(m.rules === "CE" ? "UP" : m.rules === "PE" ? "DOWN" : "UNCLEAR") + (m.open != null ? ' <span class="note">(open ' + esc(px2(m.open)) + ", at 10:15 " + esc(px2(m.last)) + ")</span>" : "") + "</dd></dl></div>";
+    } else h += '<p class="note" style="margin-top:8px">' + esc(g.note || "Decided from the numbers only (no AI answer).") + "</p>";
+    if (D.inval.length) h += '<div class="banner bad" style="margin-top:12px">The AI invalidation level was crossed at ' + esc(hhmm(D.inval[0].t)) + ". The trend call proved wrong, so there are no more entries today.</div>";
+    return h + "</div>";
+  }
+  var LOGF = "all", LOGD = null;
+  function logHTML(D) {
+    var keep = { all: function () { return true; }, think: function (e) { return e.kind === "think"; }, key: function (e) { return e.kind !== "think" && e.kind !== "info"; } }[LOGF];
+    var rows = [];
+    for (var i = D.events.length - 1; i >= 0 && rows.length < 200; i--) {
+      var e = D.events[i]; if (!keep(e)) continue;
+      var clickable = e.kind !== "info" && e.kind !== "report", tag = e.kind === "think" ? "" : '<span class="tag ' + esc(e.kind) + '">' + esc({ ai: "AI", scan: "scan", trade: "trade", limit: "limit", error: "error", report: "report" }[e.kind] || e.kind) + "</span>";
+      rows.push('<div class="ev ' + esc(e.kind) + (clickable ? " clickable" : "") + '"' + (clickable ? ' data-i="' + i + '" role="button" tabindex="0" title="Click to see the chart the bot was reading"' : "") + "><time>" + esc(hm(e.ts)) + '</time><span class="msg">' + tag + esc(e.message) + "</span></div>");
+    }
+    var chips = [["all", "Everything"], ["think", "What the bot is thinking"], ["key", "Trades, AI and scans"]].map(function (c) { return '<button class="chip" type="button" data-f="' + c[0] + '" aria-pressed="' + (LOGF === c[0]) + '">' + c[1] + "</button>"; }).join("");
+    return '<div class="chips">' + chips + '</div><div class="events">' + (rows.length ? rows.join("") : '<div class="empty">Nothing logged for this view yet.</div>') + '</div><p class="note" style="margin-top:6px">Click any line to see the chart the bot was reading at that moment.</p>';
+  }
+  function bindLog(host, D, redraw) {
+    host.querySelectorAll(".chip").forEach(function (b) { b.addEventListener("click", function () { LOGF = b.dataset.f; redraw(); }); });
+    host.querySelectorAll(".ev.clickable").forEach(function (el) {
+      var go = function () { openSnap(D, Number(el.dataset.i)); };
+      el.addEventListener("click", go); el.addEventListener("keydown", function (ev) { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); go(); } });
+    });
+  }
+  function bindMarkers(host, D) {
+    host.querySelectorAll(".mk").forEach(function (el) {
+      var go = function () { openSnap(D, Number(el.dataset.i)); };
+      el.addEventListener("click", go); el.addEventListener("keydown", function (ev) { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); go(); } });
+    });
+  }
+
+  /* ---------- snapshot window: the chart at the moment of one log line ---------- */
+  var SNAP = null, modalEl = $("#modal"), lastFocus = null;
+  function openSnap(D, idx) {
+    var list = []; D.events.forEach(function (e, k) { if (e.kind !== "info" && e.kind !== "report") list.push(k); });
+    var pos = list.indexOf(idx); if (pos < 0) return;
+    SNAP = { D: D, list: list, pos: pos }; lastFocus = document.activeElement; renderSnap(); modalEl.hidden = false; document.body.style.overflow = "hidden"; $("#mClose").focus();
+  }
+  function closeSnap() { modalEl.hidden = true; document.body.style.overflow = ""; SNAP = null; if (lastFocus && lastFocus.focus) lastFocus.focus(); }
+  function renderSnap() {
+    var D = SNAP.D, e = D.events[SNAP.list[SNAP.pos]], mm = e.meta || {}, sd = (/watching for (CE|PE)/.exec(e.message) || [])[1] || (mm.side || null);
+    var box = mm.box || null, bsig = box ? null : boxAt(D, e.t, 180000);
+    if (bsig) { box = bsig.meta; sd = sd || bsig.side; }
+    var wide = !!(mm.ai || mm.source);
+    $("#mTitle").textContent = "What the bot saw at " + hm(e.ts);
+    $("#mPrev").disabled = SNAP.pos === 0; $("#mNext").disabled = SNAP.pos === SNAP.list.length - 1;
+    var ex = '<div class="quote">' + esc(e.message) + "</div>";
+    if (mm.ai) ex += trendCardFromMeta(mm, e);
+    else if (D.trend && e.t >= D.trend.t) { var tm = D.trend; ex += '<p class="note">Day trend at that time: <strong>' + esc(tm.side === "CE" ? "UP, calls only" : tm.side === "PE" ? "DOWN, puts only" : "unclear, no trades") + "</strong>" + (tm.meta && tm.meta.source ? " (" + esc(tm.meta.source) + ")" : "") + "</p>"; }
+    else ex += '<p class="note">The day trend had not been decided yet at that time (it is locked at 10:15 IST).</p>';
+    var kv = [];
+    if (box) kv.push(["30-second box", px2(box.lo) + " to " + px2(box.hi) + " (" + Number(box.range_pct).toFixed(3) + "% wide, " + px2(box.hi - box.lo) + " points)"]);
+    if (e.kind === "trade") { if (mm.spot != null) kv.push(["Index at entry", px2(mm.spot)]); if (mm.strike != null) kv.push(["Option", mm.sym + " " + mm.strike + " " + (mm.side || "")]); if (mm.price != null) kv.push(["Option price", px2(mm.price)]); if (mm.reason) kv.push(["Exit reason", mm.reason]); }
+    else if (mm.price != null && mm.sym == null) kv.push(["Index price", px2(mm.price)]);
+    if (kv.length) ex += '<dl class="kv">' + kv.map(function (r) { return "<dt>" + esc(r[0]) + "</dt><dd>" + esc(r[1]) + "</dd>"; }).join("") + "</dl>";
+    var chart = snapChart(D, { until: e.t, from: wide ? D.candles[0].t : undefined, spanMin: wide ? 0 : 60, h: 300, box: box, side: sd, markers: chartMarkers(D, e.t), focus: { t: e.t, p: mm.spot != null ? Number(mm.spot) : idxAt(D, e.t) } });
+    $("#mBody").innerHTML = chart + ex;
+  }
+  function trendCardFromMeta(m, e) {
+    var ai = m.ai;
+    return '<div class="card" style="margin-top:12px"><div class="row"><span class="pill ' + (ai.trend === "UP" ? "gain" : ai.trend === "DOWN" ? "loss" : "warn") + '">AI read: ' + esc(ai.trend) + '</span><span class="note">' + esc(ai.confidence) + '% sure · it was shown the candles from 09:15 to 10:15</span></div><div class="conf"><i style="width:' + Math.max(0, Math.min(100, Number(ai.confidence))) + '%"></i></div><p>' + esc(ai.reason) + "</p>" +
+      '<dl class="kv"><dt>Support</dt><dd>' + esc(ai.support == null ? "–" : px2(ai.support)) + "</dd><dt>Resistance</dt><dd>" + esc(ai.resistance == null ? "–" : px2(ai.resistance)) + "</dd><dt>Invalidation</dt><dd>" + esc(ai.invalidation == null ? "–" : px2(ai.invalidation)) + "</dd><dt>Rules said</dt><dd>" + esc(m.rules === "CE" ? "UP" : m.rules === "PE" ? "DOWN" : "UNCLEAR") + "</dd></dl></div>";
+  }
+  function stepSnap(d) { if (SNAP && SNAP.list[SNAP.pos + d] != null) { SNAP.pos += d; renderSnap(); } }
+  $("#mClose").addEventListener("click", closeSnap);
+  $("#mPrev").addEventListener("click", function () { stepSnap(-1); });
+  $("#mNext").addEventListener("click", function () { stepSnap(1); });
+  modalEl.addEventListener("click", function (ev) { if (ev.target === modalEl) closeSnap(); });
+  document.addEventListener("keydown", function (ev) { if (modalEl.hidden) return; if (ev.key === "Escape") closeSnap(); else if (ev.key === "ArrowLeft") stepSnap(-1); else if (ev.key === "ArrowRight") stepSnap(1); });
+
   /* ---------- TODAY ---------- */
   function viewToday() {
     var today = istDate();
-    var since = today + "T00:00:00+05:30";
     return Promise.all([
       q(sb.from("live_status").select("*").eq("id", 1).maybeSingle()),
       q(sb.from("trades").select("*").eq("trade_date", today).order("entry_ts", { ascending: true })),
-      q(sb.from("events").select("ts,kind,message").gte("ts", since).order("ts", { ascending: false }).limit(60)),
+      loadDay(today),
       getCapital()
     ]).then(function (res) {
-      var st = res[0], trades = res[1] || [], events = res[2] || [], capital = res[3];
+      var st = res[0], trades = res[1] || [], D = res[2], capital = res[3];
       var html = '<div class="stack">';
       if (!st || st.trade_date !== today) {
-        html += '<div class="banner">No run has reported yet today. The run starts around 09:35 IST on market days. ' + (st ? "Last run: " + esc(shortDate(st.trade_date)) + "." : "") + "</div>";
+        html += '<div class="banner">No run has reported yet today. The run starts around 10:00 IST on Monday, Tuesday, Thursday and Friday (Nifty Mon and Tue, Sensex Thu and Fri). ' + (st ? "Last run: " + esc(shortDate(st.trade_date)) + "." : "") + "</div>";
       }
+      html += noMetaBanner(D);
       var live = st && st.trade_date === today;
       if (live) {
         var dayStart = num(st.equity) - num(st.official_pnl); if (!dayStart || dayStart <= 0) dayStart = capital;
@@ -350,9 +583,18 @@
             '<div class="grid" style="margin-top:12px"><div class="stat"><div class="label">Bought at</div><div class="value">' + esc(p.entry) + '</div></div><div class="stat"><div class="label">Bid now</div><div class="value">' + esc(p.last_bid == null ? "–" : p.last_bid) + '</div></div><div class="stat"><div class="label">Target / stop</div><div class="value">' + esc(p.tp) + " / " + esc(p.sl) + '</div></div><div class="stat"><div class="label">Unrealised</div><div class="value ' + cls(p.unrealized) + '">' + sinr(p.unrealized) + "</div></div></div></div></div>";
         }
       }
+      var thinking = null; for (var i = D.events.length - 1; i >= 0; i--) { if (D.events[i].kind === "think" || D.events[i].kind === "scan") { thinking = D.events[i]; break; } }
+      var lastBox = D.boxes.length ? D.boxes[D.boxes.length - 1] : null, recent = lastBox && Date.now() - lastBox.t < 240000;
+      var lastTrail = D.trail.length ? D.trail[D.trail.length - 1] : null;
+      html += '<div><h2 class="sec">Day trend</h2>' + trendCard(D) + "</div>";
+      html += '<div><h2 class="sec">The chart the bot is reading right now</h2><div class="card" id="liveChart">' +
+        snapChart(D, { spanMin: 240, h: 320, box: recent ? lastBox.meta : null, side: recent ? lastBox.side : null, markers: chartMarkers(D, null), focus: lastTrail ? { t: lastTrail.t, p: lastTrail.p } : null }) +
+        (thinking ? '<p class="note" style="margin-top:10px"><strong>' + esc(hm(thinking.ts)) + "</strong> " + esc(thinking.message) + "</p>" : "") + "</div></div>";
       html += '<div><h2 class="sec">Today\'s trades</h2>' + table(TRADE_COLS.slice(1), trades, { empty: "No trades yet today." }) + "</div>";
-      html += '<div><h2 class="sec">Activity log</h2><div class="events">' + (events.length ? events.map(function (e) { return '<div class="ev ' + esc(e.kind) + '"><time>' + esc(hm(e.ts)) + '</time><span class="msg">' + esc(e.message) + "</span></div>"; }).join("") : '<div class="empty">Nothing logged yet today.</div>') + "</div></div></div>";
+      html += '<div><h2 class="sec">Activity log</h2><div id="logHost"></div></div></div>';
       viewEl.innerHTML = html;
+      var host = $("#logHost"), draw = function () { host.innerHTML = logHTML(D); bindLog(host, D, draw); };
+      draw(); bindMarkers($("#liveChart"), D);
     });
   }
 
@@ -418,49 +660,21 @@
   }
 
   /* ---------- CHART ---------- */
-  var chartDay = null, chartSym = "NIFTY";
+  var chartDay = null;
   function viewChart() {
     var day = chartDay || istDate();
-    return Promise.all([
-      q(sb.from("candles").select("ts,open,high,low,close").eq("trade_date", day).eq("symbol", chartSym).order("ts", { ascending: true })),
-      q(sb.from("signals").select("*").eq("trade_date", day).eq("symbol", chartSym).order("ts", { ascending: true }).limit(2000)),
-      q(sb.from("daily_summary").select("trade_date").order("trade_date", { ascending: false }).limit(30))
-    ]).then(function (res) {
-      var cs = res[0] || [], sg = res[1] || [], days = (res[2] || []).map(function (d) { return d.trade_date; });
+    return Promise.all([loadDay(day), q(sb.from("daily_summary").select("trade_date").order("trade_date", { ascending: false }).limit(30))]).then(function (res) {
+      var D = res[0], days = (res[1] || []).map(function (d) { return d.trade_date; });
       if (days.indexOf(istDate()) < 0) days.unshift(istDate());
-      var head = '<div class="filters"><div><label for="cDay">Day</label><select id="cDay">' + days.map(function (d) { return '<option value="' + esc(d) + '"' + (d === day ? " selected" : "") + ">" + esc(shortDate(d)) + "</option>"; }).join("") + '</select></div>' +
-        '<div><label for="cSym">Index</label><select id="cSym"><option' + (chartSym === "NIFTY" ? " selected" : "") + '>NIFTY</option><option' + (chartSym === "SENSEX" ? " selected" : "") + '>SENSEX</option></select></div></div>';
-      var body;
-      if (!cs.length) body = '<div class="tablewrap"><div class="empty">No candles saved for this day. The bot saves them while it runs (run supabase/migration_002.sql once if you have not).</div></div>';
-      else {
-        var W = 900, H = 320, L = 52, R = 12, T = 12, B = 28, n = cs.length;
-        var lo = Math.min.apply(null, cs.map(function (c) { return Number(c.low); })), hi = Math.max.apply(null, cs.map(function (c) { return Number(c.high); }));
-        var pad = (hi - lo) * 0.05 || 1; lo -= pad; hi += pad;
-        var t0 = new Date(cs[0].ts).getTime(), t1 = new Date(cs[n - 1].ts).getTime() + 300000;
-        var x = function (t) { return L + (new Date(t).getTime() - t0) / (t1 - t0) * (W - L - R); }, y = function (v) { return T + (hi - v) / (hi - lo) * (H - T - B); };
-        var bw = Math.max(2, (W - L - R) / n * 0.6), svg = '<svg class="chart" viewBox="0 0 ' + W + " " + H + '" role="img" aria-label="Index candles with setup and trade points">';
-        [lo + pad, (lo + hi) / 2, hi - pad].forEach(function (v) { svg += '<line x1="' + L + '" x2="' + (W - R) + '" y1="' + y(v) + '" y2="' + y(v) + '" stroke="var(--rule)" stroke-dasharray="3 4"/><text x="' + (L - 6) + '" y="' + (y(v) + 4) + '" text-anchor="end" font-size="11" fill="var(--muted)">' + v.toFixed(0) + "</text>"; });
-        cs.forEach(function (c) {
-          var up = Number(c.close) >= Number(c.open), col = up ? "var(--gain)" : "var(--loss)", cx = x(c.ts) + (W - L - R) / n / 2;
-          svg += '<line x1="' + cx + '" x2="' + cx + '" y1="' + y(Number(c.high)) + '" y2="' + y(Number(c.low)) + '" stroke="' + col + '"/><rect x="' + (cx - bw / 2) + '" y="' + y(Math.max(Number(c.open), Number(c.close))) + '" width="' + bw + '" height="' + Math.max(1, Math.abs(y(Number(c.open)) - y(Number(c.close)))) + '" fill="' + col + '"/>';
-        });
-        sg.forEach(function (g) {
-          if (g.price == null) return;
-          var gx = x(g.ts), gy = y(Number(g.price)), tip = "<title>" + esc(hm(g.ts) + " " + g.kind + (g.side ? " " + g.side : "") + ": " + (g.note || "")) + "</title>";
-          if (g.kind === "scan") svg += '<circle cx="' + gx + '" cy="' + gy + '" r="2.2" fill="var(--muted)" opacity=".55">' + tip + "</circle>";
-          else if (g.kind === "setup") svg += '<path d="M' + gx + " " + (gy - 7) + " l6 7 l-6 7 l-6 -7z\" fill=\"var(--warn)\">" + tip + "</path>";
-          else if (g.kind === "confirm") svg += '<circle cx="' + gx + '" cy="' + gy + '" r="5" fill="none" stroke="var(--accent)" stroke-width="2">' + tip + "</circle>";
-          else if (g.kind === "entry") svg += '<path d="M' + gx + " " + (gy - 9) + " l7 14 h-14z\" fill=\"" + (g.side === "PE" ? "var(--loss)" : "var(--gain)") + '" stroke="var(--ink)">' + tip + "</path>";
-          else if (g.kind === "exit") svg += '<path d="M' + (gx - 5) + " " + (gy - 5) + " l10 10 m0 -10 l-10 10\" stroke=\"var(--ink)\" stroke-width=\"2.5\">" + tip + "</path>";
-        });
-        svg += '<text x="' + L + '" y="' + (H - 8) + '" font-size="11" fill="var(--muted)">' + esc(hm(cs[0].ts).slice(0, 5)) + '</text><text x="' + (W - R) + '" y="' + (H - 8) + '" text-anchor="end" font-size="11" fill="var(--muted)">' + esc(hm(cs[n - 1].ts).slice(0, 5)) + "</text></svg>";
-        var why = {}; sg.filter(function (g) { return g.kind === "scan"; }).forEach(function (g) { var k = String(g.note || "").split(":")[0]; why[k] = (why[k] || 0) + 1; });
-        body = '<div class="card">' + svg + '<div class="legend"><span>Grey dot: scan, no setup (hover for the reason)</span><span>Yellow diamond: setup found</span><span>Ring: 1-minute confirmation</span><span>Triangle: entry (green CE, red PE)</span><span>Cross: exit</span></div></div>' +
-          '<div class="card" style="margin-top:16px"><h2 class="sec">Why scans found nothing</h2>' + (Object.keys(why).length ? Object.keys(why).sort(function (a, b) { return why[b] - why[a]; }).map(function (k) { return '<div class="barrow"><span>' + esc(REASONS[k] || k) + '</span><div class="track"><div class="fill" style="width:' + (why[k] / Math.max.apply(null, Object.keys(why).map(function (z) { return why[z]; })) * 100) + '%"></div></div><span class="count">' + why[k] + "</span></div>"; }).join("") : '<p class="note">No rejected scans saved for this day.</p>') + "</div>";
-      }
-      viewEl.innerHTML = '<div class="stack">' + head + body + "</div>";
+      if (days.indexOf(day) < 0) days.push(day);
+      var head = '<div class="filters"><div><label for="cDay">Day</label><select id="cDay">' + days.map(function (d) { return '<option value="' + esc(d) + '"' + (d === day ? " selected" : "") + ">" + esc(shortDate(d)) + "</option>"; }).join("") + "</select></div></div>";
+      var html = '<div class="stack">' + head + noMetaBanner(D) + trendCard(D) +
+        '<div class="card" id="dayChart">' + snapChart(D, { h: 340, markers: chartMarkers(D, null) }) + '<p class="note" style="margin-top:8px">Click a marker (▲ ✕ ◆ !) to see what the bot saw at that moment.</p></div>' +
+        '<div><h2 class="sec">Everything the bot did and thought this day</h2><div id="logHost"></div></div></div>';
+      viewEl.innerHTML = html;
+      var host = $("#logHost"), draw = function () { host.innerHTML = logHTML(D); bindLog(host, D, draw); };
+      draw(); bindMarkers($("#dayChart"), D);
       $("#cDay").addEventListener("change", function () { chartDay = this.value; route(); });
-      $("#cSym").addEventListener("change", function () { chartSym = this.value; route(); });
     });
   }
 
@@ -483,45 +697,57 @@
     ["daily_target_pct", "Daily target (%)", "number", "Official P&L stops here (the trades after it are marked)."],
     ["daily_max_loss_pct", "Daily max loss (%)", "number", "Same, on the loss side."],
     ["max_trades_per_day", "Official trades per day", "number", ""],
+    ["max_shadow_trades", "After-limit trades per day", "number", "Cap for the record-only trades."],
     ["cooldown_bars", "Wait after an exit (5-min bars)", "number", "3 = 15 minutes."],
     ["max_hold_min", "Maximum holding time (min)", "number", "Exit if the target is not reached by then. 0 = off."],
-    ["level_band_pct", "Distance from the 5-day level (%)", "number", "Buy only this close to the average low (CE) or average high (PE)."],
-    ["max_shadow_trades", "After-limit trades per day", "number", "Cap for the record-only trades."],
     ["tp_pct", "Take profit (% of option price)", "number", ""],
     ["sl_pct", "Stop loss (% of option price)", "number", ""],
+    ["trend_mode", "Day trend decided by", "select:ai,rules,both", "ai = Claude reads the first hour. rules = numbers only. both = they must agree."],
+    ["ai_provider", "AI provider", "select:groq,anthropic", "groq needs the GROQ_API_KEY secret, anthropic needs ANTHROPIC_API_KEY."],
+    ["ai_model", "AI model name", "text", "Must match the provider. Groq example: llama-3.3-70b-versatile. If it is wrong, the bot falls back to the rules."],
+    ["ai_min_confidence", "AI minimum confidence (%)", "number", "Below this the AI verdict counts as unclear."],
+    ["trend_min_move_pct", "Rule trend: minimum move from the open (%)", "number", ""],
+    ["entry_mode", "Entry style", "select:consolidation,pullback", "consolidation = flat 30-second box, then buy in its cheap end. pullback = bounce, then turn."],
+    ["box_bars", "Box length (30-second bars)", "number", "10 = the last 5 minutes."],
+    ["box_min_range_pct", "Box: smallest width (%)", "number", "Narrower is too tight to trade."],
+    ["box_max_range_pct", "Box: widest (%)", "number", "Wider is not a consolidation."],
+    ["box_drift_max", "Box: allowed drift (share of its width)", "number", "Keeps the box flat, not sliding."],
+    ["box_entry_zone", "Box: buy zone (share of its width)", "number", "0.25 = the cheapest quarter."],
+    ["fall_min_pct", "Box must sit this far from the open (%)", "number", "In the trend direction."],
+    ["pullback_min_pct", "Pullback style: bounce needed (%)", "number", ""],
+    ["turn_pct", "Pullback style: turn needed (%)", "number", ""],
+    ["think_every_sec", "Write a thinking line every (sec)", "number", "How often the activity log shows what the bot is thinking."],
     ["vix_min", "India VIX minimum", "number", "Below this: too quiet, no trades."],
     ["vix_max", "India VIX maximum", "number", "Above this: too volatile, no trades."],
     ["bar_range_min_pct", "Candle size minimum (%)", "number", "Average 5-minute candle range. Smaller = too quiet."],
     ["bar_range_max_pct", "Candle size maximum (%)", "number", "Larger = too wild."],
-    ["leg_min_pct", "Minimum trend move (%)", "number", "Size of the up or down move before the pause."],
     ["max_spread_pct", "Max option bid-ask gap (%)", "number", ""],
     ["min_opt_volume", "Min option volume", "number", ""],
-    ["entry_start", "First entry time", "time", "IST. The setup needs about 1.5 hours of candles anyway."],
+    ["entry_start", "Trend decided / first entry time", "time", "IST. The day trend is locked at this time."],
     ["entry_end", "Last entry time", "time", "IST."]
   ];
+  function fieldInput(f, v) {
+    var id = 's_' + f[0];
+    if (f[2].indexOf("select:") === 0) return '<select id="' + id + '">' + f[2].slice(7).split(",").map(function (o) { return '<option value="' + o + '"' + (String(v) === o ? " selected" : "") + ">" + o + "</option>"; }).join("") + "</select>";
+    return '<input id="' + id + '" type="' + f[2] + '"' + (f[2] === "number" ? ' step="any"' : "") + ' value="' + esc(v == null ? "" : v) + '">';
+  }
   function viewSettings() {
     return q(sb.from("settings").select("data").eq("id", 1).maybeSingle()).then(function (row) {
       var d = (row && row.data) || {};
-      var syms = d.symbols || ["NIFTY"];
       var html = '<form id="sform" class="card"><div class="check"><input type="checkbox" id="s_enabled" ' + (d.enabled === false ? "" : "checked") + '><label for="s_enabled" style="margin:0">Trading enabled<span class="help">Turn off to skip the next runs (they exit straight away).</span></label></div>' +
         '<div class="check"><input type="checkbox" id="s_cont" ' + (d.continue_after_limit === false ? "" : "checked") + '><label for="s_cont" style="margin:0">Keep paper trading after the daily limit<span class="help">The trades are saved and marked "after limit". Official P&amp;L stays frozen.</span></label></div>' +
-        '<div class="check"><input type="checkbox" id="s_confirm" ' + (d.confirm_1m === false ? "" : "checked") + '><label for="s_confirm" style="margin:0">Confirm entries on the 1-minute chart<span class="help">The setup is found on 5-minute candles; the buy waits for a 1-minute candle in the trade direction.</span></label></div>' +
-        '<div class="check"><input type="checkbox" id="s_level" ' + (d.use_level === false ? "" : "checked") + '><label for="s_level" style="margin:0">Use the 5-day average level<span class="help">CE only just above the average low of the last 5 days and today\'s pause; PE only just below the average high.</span></label></div>' +
-        '<div class="check"><span style="min-width:90px">Instruments</span><label style="margin:0;font-weight:400"><input type="checkbox" id="s_nifty" ' + (syms.indexOf("NIFTY") > -1 ? "checked" : "") + '> Nifty</label><label style="margin:0 0 0 14px;font-weight:400"><input type="checkbox" id="s_sensex" ' + (syms.indexOf("SENSEX") > -1 ? "checked" : "") + '> Sensex</label></div>' +
-        '<div class="fields">' + FIELDS.map(function (f) { var v = d[f[0]]; return '<div class="field"><label for="s_' + f[0] + '">' + esc(f[1]) + '</label><input id="s_' + f[0] + '" type="' + f[2] + '"' + (f[2] === "number" ? ' step="any"' : "") + ' value="' + esc(v == null ? "" : v) + '"><div class="help">' + esc(f[3]) + "</div></div>"; }).join("") + "</div>" +
+        '<p class="note">Nifty is traded on Monday and Tuesday, Sensex on Thursday and Friday, nothing on Wednesday.</p>' +
+        '<div class="fields">' + FIELDS.map(function (f) { return '<div class="field"><label for="s_' + f[0] + '">' + esc(f[1]) + "</label>" + fieldInput(f, d[f[0]]) + '<div class="help">' + esc(f[3]) + "</div></div>"; }).join("") + "</div>" +
         '<div class="actions"><button class="btn" id="saveBtn" type="submit">Save settings</button><span id="saveMsg" role="status"></span></div>' +
         '<p class="note" style="margin-top:14px">Changes apply from the next run. A run that is already going keeps the numbers it started with.</p></form>' +
-        '<div class="card" style="margin-top:20px"><h2 class="sec">Run now</h2><p>The run starts by itself around 09:35 IST on weekdays. To start one by hand, open the workflow and press "Run workflow".</p><div class="actions"><a class="btn ghost" target="_blank" rel="noopener" href="https://github.com/' + esc(CFG.GITHUB_REPO) + '/actions/workflows/paper-trade.yml">Open the workflow</a><a class="btn ghost" target="_blank" rel="noopener" href="https://github.com/' + esc(CFG.GITHUB_REPO) + '/actions">All runs and logs</a></div></div>';
+        '<div class="card" style="margin-top:20px"><h2 class="sec">Run now</h2><p>The run starts by itself around 10:00 IST: Nifty on Monday and Tuesday, Sensex on Thursday and Friday. To start one by hand, open the workflow and press "Run workflow".</p><div class="actions"><a class="btn ghost" target="_blank" rel="noopener" href="https://github.com/' + esc(CFG.GITHUB_REPO) + '/actions/workflows/paper-trade.yml">Open the workflow</a><a class="btn ghost" target="_blank" rel="noopener" href="https://github.com/' + esc(CFG.GITHUB_REPO) + '/actions">All runs and logs</a></div></div>';
       viewEl.innerHTML = html;
       $("#sform").addEventListener("submit", function (e) {
         e.preventDefault();
-        var data = Object.assign({}, d);
-        data.enabled = $("#s_enabled").checked; data.confirm_1m = $("#s_confirm").checked; data.use_level = $("#s_level").checked; data.continue_after_limit = $("#s_cont").checked;
-        data.symbols = [$("#s_nifty").checked ? "NIFTY" : null, $("#s_sensex").checked ? "SENSEX" : null].filter(Boolean);
-        var bad = null;
+        var data = Object.assign({}, d), bad = null;
+        data.enabled = $("#s_enabled").checked; data.continue_after_limit = $("#s_cont").checked;
         FIELDS.forEach(function (f) { var raw = $("#s_" + f[0]).value; if (raw === "") return; if (f[2] === "number") { var n = Number(raw); if (isNaN(n)) bad = f[1]; else data[f[0]] = n; } else data[f[0]] = raw; });
         var msg = $("#saveMsg");
-        if (!data.symbols.length) bad = "Instruments (pick at least one)";
         if (bad) { msg.className = "error"; msg.textContent = "Check this value: " + bad; return; }
         $("#saveBtn").disabled = true; msg.className = "note"; msg.textContent = "Saving…";
         sb.from("settings").upsert({ id: 1, data: data, updated_at: new Date().toISOString() }).then(function (r) {
