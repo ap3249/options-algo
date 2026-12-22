@@ -111,7 +111,7 @@ class Config:
     opt_fall_min_pct: float = 6.0       # premium must fall at least this much from its recent high to the box top
     opt_fall_bars: int = 40             # look for that high in the 30-second bars before the box (40 = 20 min)
     opt_box_min_range_pct: float = 0.8  # premium box narrower than this: dead
-    opt_box_max_range_pct: float = 5.0  # wider than this: not a consolidation
+    opt_box_max_range_pct: float = 8.0  # wider than this: not a consolidation
     trend_min_move_pct: float = 0.15    # price must be at least this far from the day's open
     trend_mode: str = "ai"              # "ai" (Claude reads the morning chart), "rules" (numbers only), "both" (must agree)
     ai_min_confidence: int = 60         # below this the AI verdict counts as UNCLEAR
