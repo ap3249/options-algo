@@ -117,7 +117,7 @@ class Config:
     ai_min_confidence: int = 60         # below this the AI verdict counts as UNCLEAR
     ai_provider: str = "groq"           # "groq" (GROQ_API_KEY) or "anthropic" (ANTHROPIC_API_KEY)
     ai_model: str = "llama-3.3-70b-versatile"   # a Groq model name; use a Claude model name with "anthropic"
-    think_every_sec: int = 30           # how often the "what I am thinking" line is written to the activity log
+    think_every_sec: int = 10           # how often the "what I am thinking" line is written to the activity log
     pullback_min_pct: float = 0.10      # bounce (down day) / dip (up day) needed before an entry
     turn_pct: float = 0.03              # ...and this much move back in the trend direction
 
