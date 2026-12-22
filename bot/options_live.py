@@ -102,7 +102,7 @@ class Config:
     # day trend (decided once at entry_start) and tick entry, all in % of the index
     entry_mode: str = "zone"            # "zone" (index resistance/support), "premium" (option falls, then flat box), "consolidation" (index box) or "pullback"
     # "zone" mode: all levels are read on the INDEX 1-minute chart, in % of the index
-    react_min_pct: float = 0.08         # price must have turned at least this far from a level (about 20 NIFTY points)
+    react_min_pct: float = 0.03         # even a small turn from a level counts (about 8 NIFTY points)
     zone_width_pct: float = 0.03        # half width of the zone around the level (about 8 points)
     zone_base_bars: int = 10            # candles up to the turn that are checked for consolidation
     zone_strong_bars: int = 6           # this many of them close near the level = strong zone
@@ -1080,9 +1080,9 @@ class LiveEngine:
             del self.used_zone[sym]
             used = None
         zones = []
-        for i in range(5, len(high) - 5):
+        for i in range(2, len(high) - 2):
             level = high[i]
-            if level < max(high[i - 5:i + 6]):
+            if level < max(high[i - 2:i + 3]):
                 continue
             if any(c > level + w for c in close[i + 1:]):   # broken: no longer a level
                 continue
