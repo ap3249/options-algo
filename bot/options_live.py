@@ -8,8 +8,8 @@ Strategy rules (all in this one file):
   * runs only during market hours, squares off at 15:15, stops for the day at +10% / -8%
   * Mon/Tue trade NIFTY, Thu/Fri trade SENSEX, no trades on Wednesday
   * at 10:15 the day's trend is decided ONCE and locked: UP -> only CE, DOWN -> only PE, unclear -> no trade
-  * the index LTP is read every 2 seconds: in a DOWN day wait for a bounce, buy PE when it turns down again
-    (mirror image for an UP day). No 1-minute candle confirmation.
+  * entry is read on the OPTION PREMIUM (LTP every 2 seconds): the premium must first FALL, then go flat
+    (consolidate), and the buy happens at the cheap end of that flat box. No 1-minute candle confirmation.
   * India VIX band + 5-minute bar range must be neither too low nor too high
   * instruments: Nifty (NSE) and, optionally, Sensex (BSE) weekly options
   * option premium >= 50, not too far OTM, real option volume + bid/ask spread filters
@@ -100,13 +100,18 @@ class Config:
     cooldown_bars: int = 3              # 5-minute bars to wait after an exit before the next entry (3 = 15 min)
 
     # day trend (decided once at entry_start) and tick entry, all in % of the index
-    entry_mode: str = "consolidation"   # "consolidation" (30-second box) or "pullback" (bounce then turn)
+    entry_mode: str = "premium"         # "premium" (option falls, then flat box), "consolidation" (index box) or "pullback"
     box_bars: int = 10                  # 30-second bars that make the box (10 = last 5 minutes)
     box_min_range_pct: float = 0.04     # box narrower than this: too tight to trade
     box_max_range_pct: float = 0.10     # box wider than this: not a consolidation
     box_drift_max: float = 0.45         # box start->end drift at most 45% of its range (flat, not sliding)
     box_entry_zone: float = 0.25        # buy in the cheapest 25% of the box (index high for PE, low for CE)
     fall_min_pct: float = 0.20          # the box must already sit this far beyond the day's open, in trend direction
+    # "premium" mode: all in % of the OPTION premium (box_bars, box_drift_max, box_entry_zone apply too)
+    opt_fall_min_pct: float = 6.0       # premium must fall at least this much from its recent high to the box top
+    opt_fall_bars: int = 40             # look for that high in the 30-second bars before the box (40 = 20 min)
+    opt_box_min_range_pct: float = 0.8  # premium box narrower than this: dead
+    opt_box_max_range_pct: float = 5.0  # wider than this: not a consolidation
     trend_min_move_pct: float = 0.15    # price must be at least this far from the day's open
     trend_mode: str = "ai"              # "ai" (Claude reads the morning chart), "rules" (numbers only), "both" (must agree)
     ai_min_confidence: int = 60         # below this the AI verdict counts as UNCLEAR
@@ -480,6 +485,7 @@ class LiveEngine:
         self.last_think = 0.0
         self.last_hold_log = 0.0
         self.b30: dict[str, list] = {}     # symbol -> 30-second bars built from LTP ticks: [bucket, o, h, l, c]
+        self.watch: dict[str, dict] = {}   # symbol -> option contract whose premium is being watched
         self.last_flush = 0.0
         self.last_status = 0.0
         self.last_vix = None
@@ -870,6 +876,85 @@ class LiveEngine:
             return False, f"Flat box {lo:.0f}-{hi:.0f} found; waiting for price to reach the cheap end", box
         return True, f"Box {lo:.0f}-{hi:.0f}, price is in the cheapest zone", box
 
+    # ---- "premium" mode: the option itself must fall first, then consolidate
+    def premium_signal(self, key: str, px: float):
+        """Returns (fire, note, box). All prices here are option premium."""
+        cfg, bars = self.cfg, self.b30.get(key, [])
+        run = [bars[-1]]                                    # only an unbroken run of bars counts
+        for b in reversed(bars[:-1]):
+            if b[0] != run[0][0] - 1:
+                break
+            run.insert(0, b)
+        if len(run) <= cfg.box_bars:
+            return False, f"Building 30-second premium candles: {len(run)}/{cfg.box_bars + 1}", None
+        w = run[-cfg.box_bars:]
+        before = run[-(cfg.box_bars + cfg.opt_fall_bars):-cfg.box_bars]
+        hi, lo = max(b[2] for b in w), min(b[3] for b in w)
+        rng = hi - lo
+        peak = max(b[2] for b in before)
+        fall = (peak - hi) / peak * 100
+        if fall < cfg.opt_fall_min_pct:
+            return False, f"Premium has not fallen enough yet: {fall:.1f}% (needs {cfg.opt_fall_min_pct}%)", None
+        rng_pct = rng / px * 100
+        if not (cfg.opt_box_min_range_pct <= rng_pct <= cfg.opt_box_max_range_pct):
+            return False, (f"Premium fell {fall:.1f}%, but the range is {rng_pct:.1f}%, outside "
+                           f"{cfg.opt_box_min_range_pct}-{cfg.opt_box_max_range_pct}%: not flat yet"), None
+        box = {"hi": round(hi, 2), "lo": round(lo, 2), "range_pct": round(rng_pct, 2), "fall_pct": round(fall, 2)}
+        if abs(w[-1][4] - w[0][1]) > cfg.box_drift_max * rng:
+            return False, "Premium is still sliding, not a flat box", box
+        if px > lo + cfg.box_entry_zone * rng:
+            return False, f"Flat box {lo:.2f}-{hi:.2f} found; waiting for the cheap end", box
+        return True, f"Premium fell {fall:.1f}%, flat box {lo:.2f}-{hi:.2f}, price in the cheapest zone", box
+
+    def contracts_near(self, sym: str, side: str, spot: float) -> list:
+        """ATM and up to max_otm_steps OTM strikes of the nearest allowed expiry (ATM first)."""
+        contracts = [c for c in self.ins["opts"][sym][side]
+                     if (c["expiry"] - self.day).days >= self.cfg.min_dte]
+        if not contracts:
+            return []
+        expiry = min(c["expiry"] for c in contracts)
+        chain = sorted((c for c in contracts if c["expiry"] == expiry), key=lambda c: c["strike"])
+        atm = min(range(len(chain)), key=lambda i: abs(chain[i]["strike"] - spot))
+        step = 1 if side == "CE" else -1
+        return [chain[atm + step * k] for k in range(self.cfg.max_otm_steps + 1)
+                if 0 <= atm + step * k < len(chain)]
+
+    def pick_contract(self, sym: str, side: str, cand: list):
+        """Most OTM strike that passes the premium, spread and volume filters -> (contract, ask) or None."""
+        qs = self.c.quotes([c["key"] for c in cand]) if cand else {}
+        for c in reversed(cand):
+            q = qs.get(c["key"])
+            if not q:
+                continue
+            ask, bid = best_price(q, "sell"), best_price(q, "buy")
+            if ask <= 0 or bid <= 0 or ask < self.cfg.min_premium:
+                continue
+            if (ask - bid) / ask * 100 > self.o.max_spread_pct:
+                self.skip("spread_too_wide")
+                continue
+            if float(q.get("volume") or 0) < self.o.min_opt_volume:
+                self.skip("option_volume_low")
+                continue
+            return c, ask
+        return None
+
+    def watched(self, sym: str, side: str, spot: float):
+        """Keep watching one strike (so its candles stay continuous) until spot moves well away from it."""
+        near = self.contracts_near(sym, side, spot)
+        if not near:
+            return None
+        c = self.watch.get(sym)
+        if c:
+            gap = abs(near[1]["strike"] - near[0]["strike"]) if len(near) > 1 else 0
+            if c["expiry"] == near[0]["expiry"] and abs(c["strike"] - spot) <= gap * (self.cfg.max_otm_steps + 1):
+                return c
+        pick = self.pick_contract(sym, side, near)
+        if not pick:
+            return None
+        self.watch[sym] = pick[0]
+        self.log(f"{sym}: now watching the premium of {pick[0]['strike']:g} {side}", kind="scan")
+        return pick[0]
+
     def think(self, sym: str, now: datetime, side: str, note: str, px: float, box: dict | None):
         """One throttled 'what the bot is thinking' line for the activity log, plus the box for the chart."""
         if time.time() - self.last_think < self.cfg.think_every_sec:
@@ -877,7 +962,7 @@ class LiveEngine:
         self.last_think = time.time()
         self.log(f"{sym} watching for {side}: {note} | LTP {px:.2f}", now, kind="think",
                  meta={"price": round(px, 2), "box": box})
-        if box:
+        if box and self.cfg.entry_mode == "consolidation":     # the dashboard chart is in index points
             self.signal(now, sym, "box", px, side, note, meta=box)
 
     # ---- every 2 seconds: tick entry in the direction of the day trend
@@ -912,15 +997,32 @@ class LiveEngine:
                          f"wrong, no more entries today", now, kind="ai", meta={"price": px, "level": inv})
                 self.signal(now, sym, "invalidated", px, side, f"crossed {inv:.2f}", meta={"level": inv})
                 continue
+            contract = None
+            if cfg.entry_mode == "premium":
+                contract = self.watched(sym, side, px)
+                if contract is None:
+                    continue
+                okey = contract["key"]
+                opx = float((self.c.quotes([okey]).get(okey) or {}).get("last_price") or 0)
+                if opx <= 0:
+                    continue
+                self.add_tick(okey, now, opx)               # keeps building bars during the cooldown too
             if self.cooldown.get(sym, now) > now:
                 self.swing.pop(sym, None)
-                if cfg.entry_mode == "consolidation":
+                if cfg.entry_mode != "pullback":
                     self.think(sym, now, side, f"cooling down until {self.cooldown[sym]:%H:%M}", px, None)
                 continue
             d = 1 if side == "CE" else -1                   # flip the sign so "higher" = with the trend
             v, day_open = px * d, self.trend[sym]["open"] * d
             box = None
-            if cfg.entry_mode == "consolidation":
+            if cfg.entry_mode == "premium":
+                fire, note, box = self.premium_signal(okey, opx)
+                if not fire:
+                    self.think(sym, now, side, f"{contract['strike']:g} {side} @ {opx:.2f}: {note}", px, box)
+                    continue
+                self.b30[okey] = []                         # this box is used up
+                what = f"{contract['strike']:g} {side} premium fell and consolidated ({opx:.2f}), index"
+            elif cfg.entry_mode == "consolidation":
                 fire, note, box = self.box_signal(sym, side, px, d, day_open)
                 if not fire:
                     self.think(sym, now, side, note, px, box)
@@ -951,50 +1053,27 @@ class LiveEngine:
                 continue
             leg = abs(px / self.trend[sym]["open"] - 1) * 100
             self.last_scan = f"{sym}: {what} at {px:.2f} -> {side}"
-            self.log(self.last_scan, now, kind="scan", meta={"price": px, "box": box if cfg.entry_mode == "consolidation" else None})
+            self.log(self.last_scan, now, kind="scan", meta={"price": px, "box": box if cfg.entry_mode != "pullback" else None})
             if cfg.entry_mode == "consolidation" and box:
                 self.signal(now, sym, "box", px, side, note, meta=box)
-            self.try_enter(now, sym, side, vix, leg)
+            self.try_enter(now, sym, side, vix, leg, contract)
             if self.pos is not None:
                 return
 
-    def try_enter(self, now: datetime, sym: str, side: str, vix: float, leg: float):
+    def try_enter(self, now: datetime, sym: str, side: str, vix: float, leg: float, contract: dict | None = None):
         cfg = self.cfg
         phase = "after_limit" if self.limit_hit else "official"
         spot_q = self.c.quotes([self.ins["spot"][sym]]).get(self.ins["spot"][sym])
         if not spot_q:
             return
         spot = float(spot_q["last_price"])
-        contracts = [c for c in self.ins["opts"][sym][side]
-                     if (c["expiry"] - self.day).days >= cfg.min_dte]
-        if not contracts:
+        cand = [contract] if contract else self.contracts_near(sym, side, spot)   # buy the strike we watched
+        if not cand:
             self.skip("no_contracts")
             return
-        expiry = min(c["expiry"] for c in contracts)
-        chain = sorted((c for c in contracts if c["expiry"] == expiry), key=lambda c: c["strike"])
-        strikes = [c["strike"] for c in chain]
-        atm = min(range(len(strikes)), key=lambda i: abs(strikes[i] - spot))
-        step = 1 if side == "CE" else -1
-        cand = [chain[atm + step * k] for k in range(cfg.max_otm_steps + 1)
-                if 0 <= atm + step * k < len(chain)]
-        qs = self.c.quotes([c["key"] for c in cand])
-        pick = None
-        for c in reversed(cand):                            # most OTM first, then towards ATM
-            q = qs.get(c["key"])
-            if not q:
-                continue
-            ask, bid = best_price(q, "sell"), best_price(q, "buy")
-            if ask <= 0 or bid <= 0 or ask < cfg.min_premium:
-                continue
-            if (ask - bid) / ask * 100 > self.o.max_spread_pct:
-                self.skip("spread_too_wide")
-                continue
-            if float(q.get("volume") or 0) < self.o.min_opt_volume:
-                self.skip("option_volume_low")
-                continue
-            pick = (c, ask)
-            break
+        pick = self.pick_contract(sym, side, cand)
         if pick is None:
+            self.watch.pop(sym, None)
             self.log(f"{sym}: no strike passes premium>={cfg.min_premium:g}, spread<={self.o.max_spread_pct}%, "
                      f"volume>={self.o.min_opt_volume}", now)
             return
