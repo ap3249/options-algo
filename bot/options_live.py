@@ -112,6 +112,12 @@ class Config:
     opt_swing_pct: float = 3.0          # a rise/fall of this size counts as a turn; the fall is measured from the latest high
     opt_box_min_range_pct: float = 0.8  # premium box narrower than this: dead
     opt_box_max_range_pct: float = 8.0  # wider than this: not a consolidation
+    # the fall is judged RELATIVE to the premium's own chart (opt_fall_min_pct now only helps swing_high() tell a new fall from an old one)
+    opt_fall_mult: float = 6.0          # fall (swing high -> now) must be at least this many times the premium's average 30-second candle
+    opt_fall_box_mult: float = 3.0      # ...and at least this many times the height of the box that formed after it
+    opt_fall_min_bars: int = 6          # the fall must take at least this many 30-second bars (one candle is not a fall)
+    opt_fall_max_single: float = 0.5    # no single candle may account for more than this share of the fall
+    zone_strong_touches: int = 2        # box with this many bounces off its cheap end = strong zone: no cooldown after a non-stop exit
     trend_min_move_pct: float = 0.15    # price must be at least this far from the day's open
     trend_mode: str = "ai"              # "ai" (Claude reads the morning chart), "rules" (numbers only), "both" (must agree)
     ai_min_confidence: int = 60         # below this the AI verdict counts as UNCLEAR
@@ -485,6 +491,7 @@ class LiveEngine:
         self.last_think = 0.0
         self.last_hold_log = 0.0
         self.b30: dict[str, list] = {}     # symbol -> 30-second bars built from LTP ticks: [bucket, o, h, l, c]
+        self.entry_box: dict | None = None
         self.watch: dict[str, dict] = {}   # symbol -> option contract whose premium is being watched
         self.last_flush = 0.0
         self.last_status = 0.0
@@ -669,7 +676,11 @@ class LiveEngine:
                  f"held {int((now - p['entry_time']).total_seconds())}s",
                  now, kind="trade", meta={"price": exit_fill, "sym": p["sym"], "side": p["side"], "reason": reason})
         self.signal(now, p["sym"], "exit", exit_fill, p["side"], reason)
-        self.cooldown[p["sym"]] = now + BAR * self.cfg.cooldown_bars
+        if p.get("zone_strong") and reason != "SL":
+            self.cooldown.pop(p["sym"], None)               # strong zone held: re-entry is allowed straight away
+            self.log(f"{p['sym']}: the zone was strong and not broken, no cooldown", now, kind="scan")
+        else:
+            self.cooldown[p["sym"]] = now + BAR * self.cfg.cooldown_bars
         self.pos = None
         if phase == "official":
             self._check_limit(now)
@@ -920,19 +931,37 @@ class LiveEngine:
         hi, lo = max(b[2] for b in w), min(b[3] for b in w)
         rng = hi - lo
         peak = self.swing_high(before, hi, lo)
-        fall = (peak - px) / peak * 100 if peak > hi else 0.0   # high -> current premium
-        if fall < cfg.opt_fall_min_pct:
-            return False, f"Fall from swing high {peak:.2f} to now {px:.2f} is {fall:.1f}% (needs {cfg.opt_fall_min_pct}%)", None
+        fall_pts = peak - px if peak > hi else 0.0          # swing high -> current premium, in points
+        fall = fall_pts / peak * 100
+        recent = before[-60:]
+        avg_bar = sum(x[2] - x[3] for x in recent) / len(recent) or 1e-9   # this option's normal 30-second candle
+        if fall_pts < cfg.opt_fall_mult * avg_bar:
+            return False, (f"Fall from swing high {peak:.2f} to now {px:.2f} is {fall_pts / avg_bar:.1f}x a normal "
+                           f"candle (needs {cfg.opt_fall_mult:g}x)"), None
+        pk = max((i for i, x in enumerate(before) if x[2] >= peak - 1e-9), default=0)   # latest bar at the swing high
+        leg = before[pk:]
+        if len(leg) < cfg.opt_fall_min_bars:
+            return False, f"The drop took only {len(leg)} bars; a real fall needs {cfg.opt_fall_min_bars}+", None
+        if max(x[1] - x[4] for x in leg) > cfg.opt_fall_max_single * (peak - hi):
+            return False, "The fall is mostly one candle, not a steady fall", None
         rng_pct = rng / px * 100
         if not (cfg.opt_box_min_range_pct <= rng_pct <= cfg.opt_box_max_range_pct):
             return False, (f"Premium fell {fall:.1f}%, but the range is {rng_pct:.1f}%, outside "
                            f"{cfg.opt_box_min_range_pct}-{cfg.opt_box_max_range_pct}%: not flat yet"), None
-        box = {"hi": round(hi, 2), "lo": round(lo, 2), "range_pct": round(rng_pct, 2), "fall_pct": round(fall, 2)}
+        zone_top = lo + cfg.box_entry_zone * rng
+        touches = sum(1 for x in w if x[3] <= zone_top and x[4] > zone_top)   # bounces off the cheap end
+        strong = touches >= cfg.zone_strong_touches
+        box = {"hi": round(hi, 2), "lo": round(lo, 2), "range_pct": round(rng_pct, 2), "fall_pct": round(fall, 2),
+               "fall_x": round(fall_pts / avg_bar, 1), "touches": touches, "strong": strong}
+        if rng > 0 and (peak - hi) < cfg.opt_fall_box_mult * rng:
+            return False, f"Flat box {lo:.2f}-{hi:.2f}, but the fall is not much bigger than the box", box
         if abs(w[-1][4] - w[0][1]) > cfg.box_drift_max * rng:
             return False, "Premium is still sliding, not a flat box", box
-        if px > lo + cfg.box_entry_zone * rng:
+        if px > zone_top:
             return False, f"Flat box {lo:.2f}-{hi:.2f} found; waiting for the cheap end", box
-        return True, f"Premium fell {fall:.1f}%, flat box {lo:.2f}-{hi:.2f}, price in the cheapest zone", box
+        zt = "strong zone" if strong else "weak zone"
+        return True, (f"Premium fell {fall:.1f}% ({fall_pts / avg_bar:.0f}x a normal candle), flat box "
+                      f"{lo:.2f}-{hi:.2f} ({zt}, {touches} bounces), price in the cheapest zone"), box
 
     def seed_premium(self, key: str, now: datetime):
         """Load today's 1-minute option candles as 30-second bars, so a start/restart sees the earlier fall."""
@@ -1117,6 +1146,7 @@ class LiveEngine:
             self.log(self.last_scan, now, kind="scan", meta={"price": px, "box": box if cfg.entry_mode != "pullback" else None})
             if cfg.entry_mode == "consolidation" and box:
                 self.signal(now, sym, "box", px, side, note, meta=box)
+            self.entry_box = box if cfg.entry_mode == "premium" else None
             self.try_enter(now, sym, side, vix, leg, contract)
             if self.pos is not None:
                 return
@@ -1169,7 +1199,8 @@ class LiveEngine:
             return
         self.pos = {"sym": sym, "side": side, "key": c["key"], "strike": c["strike"], "expiry": c["expiry"],
                     "lots": nlots, "qty": qty, "entry_fill": entry_fill, "tp": tp, "sl": sl,
-                    "entry_time": now, "vix": round(vix, 2), "leg_pct": round(leg, 2), "phase": phase}
+                    "entry_time": now, "vix": round(vix, 2), "leg_pct": round(leg, 2), "phase": phase,
+                    "zone_strong": bool((self.entry_box or {}).get("strong"))}
         if phase == "official":
             self.ntr += 1
         else:
