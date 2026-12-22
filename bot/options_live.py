@@ -109,7 +109,7 @@ class Config:
     fall_min_pct: float = 0.20          # the box must already sit this far beyond the day's open, in trend direction
     # "premium" mode: all in % of the OPTION premium (box_bars, box_drift_max, box_entry_zone apply too)
     opt_fall_min_pct: float = 6.0       # premium must fall at least this much from its recent high to the box top
-    opt_fall_bars: int = 40             # look for that high in the 30-second bars before the box (40 = 20 min)
+    opt_swing_pct: float = 2.0          # a turn of this size marks where the latest fall started (its swing high)
     opt_box_min_range_pct: float = 0.8  # premium box narrower than this: dead
     opt_box_max_range_pct: float = 8.0  # wider than this: not a consolidation
     trend_min_move_pct: float = 0.15    # price must be at least this far from the day's open
@@ -842,7 +842,7 @@ class LiveEngine:
             b[2], b[3], b[4] = max(b[2], px), min(b[3], px), px
         else:
             bars.append([bucket, px, px, px, px])
-            del bars[:-60]
+            del bars[:-750]
 
     def box_signal(self, sym: str, side: str, px: float, d: int, day_open: float):
         """Returns (fire, note, box). note = plain-English state for the activity log, box = the box for the chart."""
@@ -876,6 +876,18 @@ class LiveEngine:
             return False, f"Flat box {lo:.0f}-{hi:.0f} found; waiting for price to reach the cheap end", box
         return True, f"Box {lo:.0f}-{hi:.0f}, price is in the cheapest zone", box
 
+    def swing_high(self, before: list, hi: float, lo: float) -> float:
+        """High where the latest fall into the box started: walk back from the box until the fall's start."""
+        turn, peak = self.cfg.opt_swing_pct / 100, hi
+        for b in reversed(before):
+            peak = max(peak, b[2])
+            if peak > hi * (1 + turn):
+                if b[3] <= peak * (1 - turn):               # price was lower before this high: found it
+                    break
+            elif b[3] < lo * (1 - self.cfg.opt_fall_min_pct / 100):
+                break                                       # price came up from below: this is not a fall
+        return peak
+
     # ---- "premium" mode: the option itself must fall first, then consolidate
     def premium_signal(self, key: str, px: float):
         """Returns (fire, note, box). All prices here are option premium."""
@@ -888,13 +900,13 @@ class LiveEngine:
         if len(run) <= cfg.box_bars:
             return False, f"Building 30-second premium candles: {len(run)}/{cfg.box_bars + 1}", None
         w = run[-cfg.box_bars:]
-        before = run[-(cfg.box_bars + cfg.opt_fall_bars):-cfg.box_bars]
+        before = run[:-cfg.box_bars]
         hi, lo = max(b[2] for b in w), min(b[3] for b in w)
         rng = hi - lo
-        peak = max(b[2] for b in before)
+        peak = self.swing_high(before, hi, lo)
         fall = (peak - hi) / peak * 100
         if fall < cfg.opt_fall_min_pct:
-            return False, f"Premium has not fallen enough yet: {fall:.1f}% (needs {cfg.opt_fall_min_pct}%)", None
+            return False, f"Fall from swing high {peak:.2f} is only {fall:.1f}% (needs {cfg.opt_fall_min_pct}%)", None
         rng_pct = rng / px * 100
         if not (cfg.opt_box_min_range_pct <= rng_pct <= cfg.opt_box_max_range_pct):
             return False, (f"Premium fell {fall:.1f}%, but the range is {rng_pct:.1f}%, outside "
@@ -932,7 +944,7 @@ class LiveEngine:
             last = bars[-1][4]
             while bars[-1][0] < cur - 1:
                 bars.append([bars[-1][0] + 1, last, last, last, last])
-        self.b30[key] = bars[-60:]
+        self.b30[key] = bars[-750:]
         self.log(f"Loaded {len(self.b30[key])} earlier 30-second premium candles", now, kind="scan")
 
     def contracts_near(self, sym: str, side: str, spot: float) -> list:
