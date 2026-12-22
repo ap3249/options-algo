@@ -100,8 +100,13 @@ class Config:
     cooldown_bars: int = 3              # 5-minute bars to wait after an exit before the next entry (3 = 15 min)
 
     # day trend (decided once at entry_start) and tick entry, all in % of the index
-    entry_mode: str = "premium"         # "premium" (option falls, then flat box), "consolidation" (index box) or "pullback"
-    box_bars: int = 10                  # 30-second bars that make the box (10 = last 5 minutes)
+    entry_mode: str = "zone"            # "zone" (index resistance/support), "premium" (option falls, then flat box), "consolidation" (index box) or "pullback"
+    # "zone" mode: all levels are read on the INDEX 1-minute chart, in % of the index
+    react_min_pct: float = 0.08         # price must have turned at least this far from a level (about 20 NIFTY points)
+    zone_width_pct: float = 0.03        # half width of the zone around the level (about 8 points)
+    zone_base_bars: int = 10            # candles up to the turn that are checked for consolidation
+    zone_strong_bars: int = 6           # this many of them close near the level = strong zone
+    box_bars: int = 10                  # 1-minute bars that make the box (10 = last 10 minutes)
     box_min_range_pct: float = 0.04     # box narrower than this: too tight to trade
     box_max_range_pct: float = 0.10     # box wider than this: not a consolidation
     box_drift_max: float = 0.45         # box start->end drift at most 45% of its range (flat, not sliding)
@@ -113,9 +118,9 @@ class Config:
     opt_box_min_range_pct: float = 0.8  # premium box narrower than this: dead
     opt_box_max_range_pct: float = 8.0  # wider than this: not a consolidation
     # the fall is judged RELATIVE to the premium's own chart (opt_fall_min_pct now only helps swing_high() tell a new fall from an old one)
-    opt_fall_mult: float = 6.0          # fall (swing high -> now) must be at least this many times the premium's average 30-second candle
+    opt_fall_mult: float = 6.0          # fall (swing high -> now) must be at least this many times the premium's average 1-minute candle
     opt_fall_box_mult: float = 3.0      # ...and at least this many times the height of the box that formed after it
-    opt_fall_min_bars: int = 6          # the fall must take at least this many 30-second bars (one candle is not a fall)
+    opt_fall_min_bars: int = 6          # the fall must take at least this many 1-minute bars (one candle is not a fall)
     opt_fall_max_single: float = 0.5    # no single candle may account for more than this share of the fall
     zone_strong_touches: int = 2        # box with this many bounces off its cheap end = strong zone: no cooldown after a non-stop exit
     trend_min_move_pct: float = 0.15    # price must be at least this far from the day's open
@@ -490,8 +495,10 @@ class LiveEngine:
         self.trend_try = 0.0
         self.last_think = 0.0
         self.last_hold_log = 0.0
-        self.b30: dict[str, list] = {}     # symbol -> 30-second bars built from LTP ticks: [bucket, o, h, l, c]
+        self.b30: dict[str, list] = {}     # symbol -> 1-minute bars built from LTP ticks: [bucket, o, h, l, c]
         self.entry_box: dict | None = None
+        self.idx1: dict[str, tuple] = {}   # symbol -> (minute, finished 1-minute index candles)
+        self.used_zone: dict[str, float] = {}   # symbol -> level already traded, until price leaves it
         self.watch: dict[str, dict] = {}   # symbol -> option contract whose premium is being watched
         self.last_flush = 0.0
         self.last_status = 0.0
@@ -839,14 +846,14 @@ class LiveEngine:
             rng = float(((win["high"] - win["low"]) / win["close"] * 100).median())
             ok = self.cfg.bar_range_min_pct <= rng <= self.cfg.bar_range_max_pct
             self.quiet_ok[s] = ok
-            if not ok and self.cfg.entry_mode != "premium":
+            if not ok and self.cfg.entry_mode not in ("premium", "zone"):
                 self.log(f"{s}: 5-minute range {rng:.3f}% outside limits, entries paused", now, kind="scan")
             if s not in self.trend and now.time() >= self.cfg.entry_start:
                 self.decide_trend(now, s, df)
 
-    # ---- 30-second bars from the 2-second LTP
+    # ---- 1-minute bars from the 2-second LTP
     def add_tick(self, sym: str, now: datetime, px: float):
-        bucket = int(now.timestamp() // 30)
+        bucket = int(now.timestamp() // 60)
         bars = self.b30.setdefault(sym, [])
         if bars and bars[-1][0] == bucket:
             b = bars[-1]
@@ -864,17 +871,17 @@ class LiveEngine:
                 break
             run.insert(0, b)
         if len(run) < cfg.box_bars:
-            return False, f"Building 30-second candles: {len(run)}/{cfg.box_bars}", None
+            return False, f"Building 1-minute candles: {len(run)}/{cfg.box_bars}", None
         w = run[-cfg.box_bars:]
         hi, lo = max(b[2] for b in w), min(b[3] for b in w)
         rng = hi - lo
         rng_pct = rng / px * 100
         if not (cfg.box_min_range_pct <= rng_pct <= cfg.box_max_range_pct):
-            return False, (f"Last {cfg.box_bars // 2} min range is {rng_pct:.3f}%, outside "
+            return False, (f"Last {cfg.box_bars} min range is {rng_pct:.3f}%, outside "
                            f"{cfg.box_min_range_pct}-{cfg.box_max_range_pct}%: not a consolidation yet"), None
         box = {"hi": round(hi, 2), "lo": round(lo, 2), "range_pct": round(rng_pct, 3),
-               "t0": datetime.fromtimestamp(w[0][0] * 30, IST).isoformat(),
-               "t1": datetime.fromtimestamp((w[-1][0] + 1) * 30, IST).isoformat()}
+               "t0": datetime.fromtimestamp(w[0][0] * 60, IST).isoformat(),
+               "t1": datetime.fromtimestamp((w[-1][0] + 1) * 60, IST).isoformat()}
         if abs(w[-1][4] - w[0][1]) > cfg.box_drift_max * rng:
             return False, "Price is still sliding, not a flat box", None
         mid_v = (hi + lo) / 2 * d
@@ -925,7 +932,7 @@ class LiveEngine:
                 break
             run.insert(0, b)
         if len(run) <= cfg.box_bars:
-            return False, f"Building 30-second premium candles: {len(run)}/{cfg.box_bars + 1}", None
+            return False, f"Building 1-minute premium candles: {len(run)}/{cfg.box_bars + 1}", None
         w = run[-cfg.box_bars:]
         before = run[:-cfg.box_bars]
         hi, lo = max(b[2] for b in w), min(b[3] for b in w)
@@ -934,7 +941,7 @@ class LiveEngine:
         fall_pts = peak - px if peak > hi else 0.0          # swing high -> current premium, in points
         fall = fall_pts / peak * 100
         recent = before[-60:]
-        avg_bar = sum(x[2] - x[3] for x in recent) / len(recent) or 1e-9   # this option's normal 30-second candle
+        avg_bar = sum(x[2] - x[3] for x in recent) / len(recent) or 1e-9   # this option's normal 1-minute candle
         if fall_pts < cfg.opt_fall_mult * avg_bar:
             return False, (f"Fall from swing high {peak:.2f} to now {px:.2f} is {fall_pts / avg_bar:.1f}x a normal "
                            f"candle (needs {cfg.opt_fall_mult:g}x)"), None
@@ -964,8 +971,8 @@ class LiveEngine:
                       f"{lo:.2f}-{hi:.2f} ({zt}, {touches} bounces), price in the cheapest zone"), box
 
     def seed_premium(self, key: str, now: datetime):
-        """Load today's 1-minute option candles as 30-second bars, so a start/restart sees the earlier fall."""
-        cur = int(now.timestamp() // 30)
+        """Load today's 1-minute option candles, so a start/restart sees the earlier fall."""
+        cur = int(now.timestamp() // 60)
         try:
             df = self.c.intraday(key, 1)
         except (requests.RequestException, RuntimeError) as e:
@@ -975,22 +982,20 @@ class LiveEngine:
         for ts, r in df.iterrows():
             if ts.date() != self.day:
                 continue
-            first = int(ts.tz_localize(IST).timestamp() // 30)
+            first = int(ts.tz_localize(IST).timestamp() // 60)
             o, h, l, c = (float(r[k]) for k in ("open", "high", "low", "close"))
-            mid = (o + c) / 2
-            for bucket, op, cl in ((first, o, mid), (first + 1, mid, c)):
-                if bucket >= cur:
-                    break
-                while bars and bucket - bars[-1][0] > 1:    # a minute without trades: price unchanged
-                    last = bars[-1][4]
-                    bars.append([bars[-1][0] + 1, last, last, last, last])
-                bars.append([bucket, op, h, l, cl])
-        if bars and cur - bars[-1][0] <= 6:                 # bridge the last few minutes up to now
+            if first >= cur:                                # current minute is built from live ticks
+                break
+            while bars and first - bars[-1][0] > 1:         # a minute without trades: price unchanged
+                last = bars[-1][4]
+                bars.append([bars[-1][0] + 1, last, last, last, last])
+            bars.append([first, o, h, l, c])
+        if bars and cur - bars[-1][0] <= 3:                 # bridge the last few minutes up to now
             last = bars[-1][4]
             while bars[-1][0] < cur - 1:
                 bars.append([bars[-1][0] + 1, last, last, last, last])
         self.b30[key] = bars[-750:]
-        self.log(f"Loaded {len(self.b30[key])} earlier 30-second premium candles", now, kind="scan")
+        self.log(f"Loaded {len(self.b30[key])} earlier 1-minute premium candles", now, kind="scan")
 
     def contracts_near(self, sym: str, side: str, spot: float) -> list:
         """ATM and up to max_otm_steps OTM strikes of the nearest allowed expiry (ATM first)."""
@@ -1052,6 +1057,53 @@ class LiveEngine:
         if box and self.cfg.entry_mode == "consolidation":     # the dashboard chart is in index points
             self.signal(now, sym, "box", px, side, note, meta=box)
 
+    # ---- "zone" mode: resistance (PE) / support (CE) on the index chart
+    def index_bars(self, sym: str, now: datetime):
+        minute = int(now.timestamp() // 60)
+        if self.idx1.get(sym, (None,))[0] != minute:
+            df = self.c.intraday(self.ins["spot"][sym], 1)
+            start = now.replace(second=0, microsecond=0, tzinfo=None)
+            self.idx1[sym] = (minute, df[(df.index.date == self.day) & (df.index < start)])
+        return self.idx1[sym][1]
+
+    def zone_signal(self, sym: str, side: str, px: float, df: pd.DataFrame):
+        """Returns (fire, note, box). For CE all prices are sign-flipped, so support is handled like resistance."""
+        cfg = self.cfg
+        name = "resistance" if side == "PE" else "support"
+        d = 1 if side == "PE" else -1
+        high = [float(x) for x in (df["high"] if d == 1 else -df["low"])]
+        low = [float(x) for x in (df["low"] if d == 1 else -df["high"])]
+        close = [float(x) * d for x in df["close"]]
+        v, w = px * d, px * cfg.zone_width_pct / 100
+        used = self.used_zone.get(sym)
+        if used is not None and v < used * d - 2 * w:       # price left the zone: it may be traded again
+            del self.used_zone[sym]
+            used = None
+        zones = []
+        for i in range(5, len(high) - 5):
+            level = high[i]
+            if level < max(high[i - 5:i + 6]):
+                continue
+            if any(c > level + w for c in close[i + 1:]):   # broken: no longer a level
+                continue
+            if level - min(low[i + 1:]) < px * cfg.react_min_pct / 100:
+                continue
+            base = close[max(0, i - cfg.zone_base_bars + 1):i + 1]
+            near = sum(1 for c in base if level - c <= 2 * w)
+            zones.append((level, near >= cfg.zone_strong_bars))
+        here = [z for z in zones if abs(v - z[0]) <= w]
+        if not here:
+            ahead = [z[0] for z in zones if z[0] > v]
+            if not ahead:
+                return False, f"No {name} on the index chart near the price yet", None
+            return False, f"Waiting for a pullback to {name} {min(ahead) * d:.2f}", None
+        level, strong = max(here, key=lambda z: z[1])       # prefer the strong one
+        real = level * d
+        if used is not None and abs(real - used) <= w:
+            return False, f"{name} {real:.2f} already traded: price must leave the zone first", None
+        box = {"level": round(real, 2), "hi": round(real + w, 2), "lo": round(real - w, 2), "strong": strong}
+        return True, f"Index at {'strong' if strong else 'weak'} {name} {real:.2f}", box
+
     # ---- every 2 seconds: tick entry in the direction of the day trend
     def on_tick(self, now: datetime):
         cfg = self.cfg
@@ -1093,10 +1145,17 @@ class LiveEngine:
                 opx = float((self.c.quotes([okey]).get(okey) or {}).get("last_price") or 0)
                 if opx <= 0:
                     continue
-                old = self.b30.get(okey)                    # None = never loaded, [] = box already used
-                if old is None or (old and int(now.timestamp() // 30) - old[-1][0] > 1):
+                old = self.b30.get(okey)                    # None = never loaded
+                if old is None or (old and int(now.timestamp() // 60) - old[-1][0] > 1):
                     self.seed_premium(okey, now)
                 self.add_tick(okey, now, opx)               # keeps building bars during the cooldown too
+            zone = None
+            if cfg.entry_mode == "zone":                    # also runs in cooldown, to see price leave a zone
+                try:
+                    zone = self.zone_signal(sym, side, px, self.index_bars(sym, now))
+                except (requests.RequestException, RuntimeError) as e:
+                    self.log(f"{sym}: could not load index candles: {e}", now, kind="error")
+                    continue
             if self.cooldown.get(sym, now) > now:
                 self.swing.pop(sym, None)
                 if cfg.entry_mode != "pullback":
@@ -1110,14 +1169,18 @@ class LiveEngine:
                 if not fire:
                     self.think(sym, now, side, f"{contract['strike']:g} {side} @ {opx:.2f}: {note}", px, box)
                     continue
-                self.b30[okey] = []                         # this box is used up
                 what = f"{contract['strike']:g} {side} premium fell and consolidated ({opx:.2f}), index"
+            elif cfg.entry_mode == "zone":
+                fire, note, box = zone
+                if not fire:
+                    self.think(sym, now, side, note, px, box)
+                    continue
+                what = note
             elif cfg.entry_mode == "consolidation":
                 fire, note, box = self.box_signal(sym, side, px, d, day_open)
                 if not fire:
                     self.think(sym, now, side, note, px, box)
                     continue
-                self.b30[sym] = []                          # this box is used up
                 what = "consolidation box, cheapest zone"
             else:
                 best, worst = self.swing.get(sym, (v, v))
@@ -1130,7 +1193,7 @@ class LiveEngine:
                     self.skip("pullback_too_deep")
                     continue
                 what = "pullback over"
-            if cfg.entry_mode != "premium" and not self.quiet_ok.get(sym, False):   # index range filter
+            if cfg.entry_mode not in ("premium", "zone") and not self.quiet_ok.get(sym, False):   # index range filter
                 self.skip("bar_range")
                 continue
             vq = self.c.quotes([self.ins["vix"]]).get(self.ins["vix"])
@@ -1146,9 +1209,11 @@ class LiveEngine:
             self.log(self.last_scan, now, kind="scan", meta={"price": px, "box": box if cfg.entry_mode != "pullback" else None})
             if cfg.entry_mode == "consolidation" and box:
                 self.signal(now, sym, "box", px, side, note, meta=box)
-            self.entry_box = box if cfg.entry_mode == "premium" else None
+            self.entry_box = box if cfg.entry_mode in ("premium", "zone") else None
             self.try_enter(now, sym, side, vix, leg, contract)
             if self.pos is not None:
+                if cfg.entry_mode == "zone":
+                    self.used_zone[sym] = box["level"]
                 return
 
     def try_enter(self, now: datetime, sym: str, side: str, vix: float, leg: float, contract: dict | None = None):
