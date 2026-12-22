@@ -920,9 +920,9 @@ class LiveEngine:
         hi, lo = max(b[2] for b in w), min(b[3] for b in w)
         rng = hi - lo
         peak = self.swing_high(before, hi, lo)
-        fall = (peak - hi) / peak * 100
+        fall = (peak - px) / peak * 100 if peak > hi else 0.0   # high -> current premium
         if fall < cfg.opt_fall_min_pct:
-            return False, f"Fall from swing high {peak:.2f} is only {fall:.1f}% (needs {cfg.opt_fall_min_pct}%)", None
+            return False, f"Fall from swing high {peak:.2f} to now {px:.2f} is {fall:.1f}% (needs {cfg.opt_fall_min_pct}%)", None
         rng_pct = rng / px * 100
         if not (cfg.opt_box_min_range_pct <= rng_pct <= cfg.opt_box_max_range_pct):
             return False, (f"Premium fell {fall:.1f}%, but the range is {rng_pct:.1f}%, outside "
