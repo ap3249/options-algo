@@ -2,7 +2,7 @@
 // The key below must be the PUBLIC key (called "anon" or "publishable"). NEVER paste the
 // service_role / secret key here: this file is visible to anyone who opens the page.
 window.APP_CONFIG = {
-  SUPABASE_URL: "https://YOUR-PROJECT.supabase.co",
-  SUPABASE_ANON_KEY: "YOUR-PUBLIC-ANON-KEY",
-  GITHUB_REPO: "YOUR-GITHUB-USERNAME/options-algo"
+  SUPABASE_URL: "https://hqbciuqbzkxzsyfdoyfp.supabase.co",
+  SUPABASE_ANON_KEY: "sb_publishable_0JiX_OwMKawHh_1faiaf0A_mFmRO7_K",
+  GITHUB_REPO: "ap3249/options-algo"
 };
