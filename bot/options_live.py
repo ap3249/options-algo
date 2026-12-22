@@ -906,6 +906,35 @@ class LiveEngine:
             return False, f"Flat box {lo:.2f}-{hi:.2f} found; waiting for the cheap end", box
         return True, f"Premium fell {fall:.1f}%, flat box {lo:.2f}-{hi:.2f}, price in the cheapest zone", box
 
+    def seed_premium(self, key: str, now: datetime):
+        """Load today's 1-minute option candles as 30-second bars, so a start/restart sees the earlier fall."""
+        cur = int(now.timestamp() // 30)
+        try:
+            df = self.c.intraday(key, 1)
+        except (requests.RequestException, RuntimeError) as e:
+            self.log(f"Could not load earlier premium candles, building from live ticks: {e}", now, kind="error")
+            return
+        bars = []
+        for ts, r in df.iterrows():
+            if ts.date() != self.day:
+                continue
+            first = int(ts.tz_localize(IST).timestamp() // 30)
+            o, h, l, c = (float(r[k]) for k in ("open", "high", "low", "close"))
+            mid = (o + c) / 2
+            for bucket, op, cl in ((first, o, mid), (first + 1, mid, c)):
+                if bucket >= cur:
+                    break
+                while bars and bucket - bars[-1][0] > 1:    # a minute without trades: price unchanged
+                    last = bars[-1][4]
+                    bars.append([bars[-1][0] + 1, last, last, last, last])
+                bars.append([bucket, op, h, l, cl])
+        if bars and cur - bars[-1][0] <= 6:                 # bridge the last few minutes up to now
+            last = bars[-1][4]
+            while bars[-1][0] < cur - 1:
+                bars.append([bars[-1][0] + 1, last, last, last, last])
+        self.b30[key] = bars[-60:]
+        self.log(f"Loaded {len(self.b30[key])} earlier 30-second premium candles", now, kind="scan")
+
     def contracts_near(self, sym: str, side: str, spot: float) -> list:
         """ATM and up to max_otm_steps OTM strikes of the nearest allowed expiry (ATM first)."""
         contracts = [c for c in self.ins["opts"][sym][side]
@@ -1006,6 +1035,9 @@ class LiveEngine:
                 opx = float((self.c.quotes([okey]).get(okey) or {}).get("last_price") or 0)
                 if opx <= 0:
                     continue
+                old = self.b30.get(okey)                    # None = never loaded, [] = box already used
+                if old is None or (old and int(now.timestamp() // 30) - old[-1][0] > 1):
+                    self.seed_premium(okey, now)
                 self.add_tick(okey, now, opx)               # keeps building bars during the cooldown too
             if self.cooldown.get(sym, now) > now:
                 self.swing.pop(sym, None)
