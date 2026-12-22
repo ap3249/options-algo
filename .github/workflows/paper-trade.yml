@@ -1,10 +1,6 @@
 name: paper-trade
 
 on:
-  schedule:
-    # 04:05 UTC = 09:35 IST, Monday to Friday. GitHub may start scheduled runs a few minutes late.
-    # The bot stops itself at 15:15 IST (or after 345 minutes), inside GitHub's 6-hour job limit.
-    - cron: "5 4 * * 1-5"
   workflow_dispatch:   # the "Run workflow" button
 
 # Never run two trading jobs at once.

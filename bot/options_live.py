@@ -6,9 +6,11 @@ Live PAPER trading (forward test) of the options strategy on Upstox market data.
 
 Strategy rules (all in this one file):
   * runs only during market hours, squares off at 15:15, stops for the day at +10% / -8%
-  * India VIX band + average 5-minute bar range must be neither too low nor too high
-  * trend from today's 5-minute candles: uptrend -> dip + light consolidation -> CE,
-    downtrend -> bounce + light consolidation -> PE 
+  * Mon/Tue trade NIFTY, Thu/Fri trade SENSEX, no trades on Wednesday
+  * at 10:15 the day's trend is decided ONCE and locked: UP -> only CE, DOWN -> only PE, unclear -> no trade
+  * the index LTP is read every 2 seconds: in a DOWN day wait for a bounce, buy PE when it turns down again
+    (mirror image for an UP day). No 1-minute candle confirmation.
+  * India VIX band + 5-minute bar range must be neither too low nor too high
   * instruments: Nifty (NSE) and, optionally, Sensex (BSE) weekly options
   * option premium >= 50, not too far OTM, real option volume + bid/ask spread filters
   * +2% take profit / -2.75% stop loss on the option premium
@@ -69,7 +71,8 @@ LIVE_INDEX = {
     "SENSEX": {"exch": "BSE", "fo": "BSE_FO", "idx_seg": "BSE_INDEX", "idx_name": "sensex",
                "fallback": "BSE_INDEX|SENSEX"},
 }
-DEFAULT_SYMBOLS = ["NIFTY"]
+# weekday (Mon=0) -> what to trade that day
+DAY_SYMBOLS = {0: ["NIFTY"], 1: ["NIFTY"], 3: ["SENSEX"], 4: ["SENSEX"]}
 BAR = timedelta(minutes=5)
 
 
@@ -77,7 +80,7 @@ BAR = timedelta(minutes=5)
 class LiveOpts:
     min_opt_volume: int = 1000      # option volume traded today (quantity)
     max_spread_pct: float = 1.0     # (ask-bid)/ask; with a 2% target a wide spread kills the edge
-    poll_sec: float = 5.0           # how often an open position is checked
+    poll_sec: float = 2.0           # how often LTP is read (entry and exit)
     bar_grace_sec: int = 8          # wait after the 5-min boundary so the candle is published
     max_runtime_min: int = 345      # GitHub jobs are killed at 6h; stop cleanly before that
 
@@ -93,6 +96,18 @@ class Config:
     continue_after_limit: bool = True   # keep paper trading after +10% / -8% (marked after_limit)
     max_shadow_trades: int = 20         # cap for those after-limit trades
     cooldown_bars: int = 3              # 5-minute bars to wait after an exit before the next entry (3 = 15 min)
+
+    # day trend (decided once at entry_start) and tick entry, all in % of the index
+    entry_mode: str = "consolidation"   # "consolidation" (30-second box) or "pullback" (bounce then turn)
+    box_bars: int = 10                  # 30-second bars that make the box (10 = last 5 minutes)
+    box_min_range_pct: float = 0.04     # box narrower than this: too tight to trade
+    box_max_range_pct: float = 0.10     # box wider than this: not a consolidation
+    box_drift_max: float = 0.45         # box start->end drift at most 45% of its range (flat, not sliding)
+    box_entry_zone: float = 0.25        # buy in the cheapest 25% of the box (index high for PE, low for CE)
+    fall_min_pct: float = 0.20          # the box must already sit this far beyond the day's open, in trend direction
+    trend_min_move_pct: float = 0.15    # price must be at least this far from the day's open
+    pullback_min_pct: float = 0.10      # bounce (down day) / dip (up day) needed before an entry
+    turn_pct: float = 0.03              # ...and this much move back in the trend direction
 
     # market hours (times refer to BAR END)
     entry_start: dtime = dtime(10, 15)  # first 30-60 min are noisy; setup also needs ~1.5h of bars
@@ -451,7 +466,11 @@ class LiveEngine:
         self.candbuf: list[dict] = []   # 5-minute index candles for the dashboard chart
         self.pushed: dict[str, object] = {}
         self.hist: dict[str, pd.DataFrame] = {}
-        self.armed: dict | None = None  # a 5-minute setup waiting for 1-minute confirmation
+        self.trend: dict[str, dict] = {}   # symbol -> locked day trend
+        self.swing: dict[str, tuple] = {}  # symbol -> (best price, worst price since), signed by side
+        self.quiet_ok: dict[str, bool] = {}
+        self.trend_try = 0.0
+        self.b30: dict[str, list] = {}     # symbol -> 30-second bars built from LTP ticks: [bucket, o, h, l, c]
         self.last_flush = 0.0
         self.last_status = 0.0
         self.last_vix = None
@@ -664,143 +683,146 @@ class LiveEngine:
             elif self.realized + p["unrealized"] <= -self.loss_amt:
                 self.close_pos(now, bid, "DAY_STOP")
 
-    # ---- entries (called once per completed 5-minute bar)
+    # ---- day trend: decided once, then locked
+    def decide_trend(self, now: datetime, sym: str, df: pd.DataFrame):
+        """Uses only candles finished by entry_start, so a restart gives the same answer."""
+        cut = datetime.combine(self.day, self.cfg.entry_start)
+        first = df[df.index + BAR <= cut]
+        if first.empty or first.index[-1] + BAR < cut:
+            return                                          # last candle not published yet: retry
+        day_open, last = float(first["open"].iloc[0]), float(first["close"].iloc[-1])
+        avg = float(first["close"].mean())
+        move = (last - day_open) / day_open * 100
+        side = None
+        if move >= self.cfg.trend_min_move_pct and last > avg:
+            side = "CE"
+        elif move <= -self.cfg.trend_min_move_pct and last < avg:
+            side = "PE"
+        self.trend[sym] = {"side": side, "open": day_open}
+        name = {"CE": "UP -> only CE", "PE": "DOWN -> only PE", None: "UNCLEAR -> no trades today"}[side]
+        self.last_scan = f"{sym} day trend: {name} (open {day_open:.2f}, now {last:.2f}, {move:+.2f}%)"
+        self.log(self.last_scan, now, kind="scan")
+        self.signal(now, sym, "setup", last, side, self.last_scan)
+
+    # ---- every 5 minutes: chart candles and the "too quiet / too wild" check
     def on_bar_close(self, now: datetime):
+        now_naive = now.replace(tzinfo=None)
+        for s in self.symbols:
+            df = self.c.intraday(self.ins["spot"][s])
+            if df.empty:
+                continue
+            df = df[(df.index.date == self.day) & (df.index + BAR <= now_naive + timedelta(seconds=30))]
+            if df.empty:
+                continue
+            self.push_candles(s, df)
+            win = df.tail(self.cfg.consol_bars)
+            rng = float(((win["high"] - win["low"]) / win["close"] * 100).median())
+            ok = self.cfg.bar_range_min_pct <= rng <= self.cfg.bar_range_max_pct
+            self.quiet_ok[s] = ok
+            if not ok:
+                self.log(f"{s}: 5-minute range {rng:.3f}% outside limits, entries paused", now, kind="scan")
+            if s not in self.trend and now.time() >= self.cfg.entry_start:
+                self.decide_trend(now, s, df)
+
+    # ---- 30-second bars from the 2-second LTP
+    def add_tick(self, sym: str, now: datetime, px: float):
+        bucket = int(now.timestamp() // 30)
+        bars = self.b30.setdefault(sym, [])
+        if bars and bars[-1][0] == bucket:
+            b = bars[-1]
+            b[2], b[3], b[4] = max(b[2], px), min(b[3], px), px
+        else:
+            bars.append([bucket, px, px, px, px])
+            del bars[:-60]
+
+    def box_signal(self, sym: str, side: str, px: float, d: int, day_open: float) -> bool:
+        """True when the last box_bars 30-second bars are a flat box, the box lies beyond the day's open
+        in the trend direction, and the price now sits in its cheapest part (best option price)."""
+        cfg, bars = self.cfg, self.b30.get(sym, [])
+        run = [bars[-1]]                                    # only an unbroken run of bars counts
+        for b in reversed(bars[:-1]):
+            if b[0] != run[0][0] - 1:
+                break
+            run.insert(0, b)
+        if len(run) < cfg.box_bars:
+            return False
+        w = run[-cfg.box_bars:]
+        hi, lo = max(b[2] for b in w), min(b[3] for b in w)
+        rng = hi - lo
+        rng_pct = rng / px * 100
+        if not (cfg.box_min_range_pct <= rng_pct <= cfg.box_max_range_pct):
+            return False
+        if abs(w[-1][4] - w[0][1]) > cfg.box_drift_max * rng:
+            return False                                    # still sliding, not consolidating
+        mid_v = (hi + lo) / 2 * d
+        if (mid_v - day_open) / abs(day_open) * 100 < cfg.fall_min_pct:
+            return False                                    # has not moved far enough yet
+        v = px * d
+        vlo, vhi = min(hi * d, lo * d), max(hi * d, lo * d)
+        return v <= vlo + cfg.box_entry_zone * (vhi - vlo)  # cheapest option price = lowest signed price
+
+    # ---- every 2 seconds: tick entry in the direction of the day trend
+    def on_tick(self, now: datetime):
         cfg = self.cfg
-        if self.halted or self.pos is not None:
+        if self.halted or self.pos is not None or not (cfg.entry_start <= now.time() <= cfg.entry_end):
+            self.swing.clear()
             return
         count, cap = ((self.nshadow, cfg.max_shadow_trades) if self.limit_hit
                       else (self.ntr, cfg.max_trades_per_day))
         if count >= cap:
             return
-        if not (cfg.entry_start <= now.time() <= cfg.entry_end):
-            return
-        v = self.c.quotes([self.ins["vix"]]).get(self.ins["vix"])
-        if not v:
-            self.log("scan skipped: India VIX quote unavailable", now)
-            return
-        vix = float(v["last_price"])
-        self.last_vix = round(vix, 2)
-        if not (cfg.vix_min <= vix <= cfg.vix_max):
-            self.skip("vix_out_of_band")
-            self.last_scan = f"VIX {vix:.2f} outside {cfg.vix_min}-{cfg.vix_max}, no trades"
-            self.log("scan: " + self.last_scan, now, kind="scan")
-            return
-
-        best, reasons = None, []
-        now_naive = now.replace(tzinfo=None)
-        for s in self.symbols:
-            if self.cooldown.get(s, now) > now:
+        for sym in self.symbols:
+            if sym not in self.trend:
+                if time.time() - self.trend_try >= 10:
+                    self.trend_try = time.time()
+                    self.on_bar_close(now)
                 continue
-            df = self.c.intraday(self.ins["spot"][s])
-            if df.empty:
+            side = self.trend[sym]["side"]
+            if side is None:
                 continue
-            df = df[(df.index.date == self.day) & (df.index + BAR <= now_naive + timedelta(seconds=30))]
-            self.push_candles(s, df)
-            px = float(df["close"].iloc[-1]) if len(df) else None
-            res, why = detect_setup(cfg, df)
-            if res is None:
-                reasons.append(f"{s}: {why}")
-                if why != "not_enough_bars":
-                    self.skip(why)
-                    self.signal(now, s, "scan", px, None, why)
+            key = self.ins["spot"][sym]
+            px = float((self.c.quotes([key]).get(key) or {}).get("last_price") or 0)
+            if px <= 0:
                 continue
-            side, score = res
-            ok, note = self.level_ok(s, side, df)
-            if not ok:
-                reasons.append(f"{s}: away_from_level ({note})")
-                self.skip("away_from_level")
-                self.signal(now, s, "scan", px, side, "away_from_level: " + note)
+            self.add_tick(sym, now, px)                     # keeps building bars during the cooldown too
+            if self.cooldown.get(sym, now) > now:
+                self.swing.pop(sym, None)
                 continue
-            if best is None or score > best[0]:
-                best = (score, s, side, df, note)
-        if best is None:
-            self.armed = None
-            self.last_scan = f"VIX {vix:.2f} - no setup ({'; '.join(reasons) or 'cooldown'})"
-            self.log("scan: " + self.last_scan, now, kind="scan")
-            return
-        score, sym, side, df, note = best
-        px = float(df["close"].iloc[-1])
-        self.signal(now, sym, "setup", px, side, f"trend leg {score:.2f}%" + (f", {note}" if note else ""))
-        if cfg.confirm_1m:
-            cons = df.tail(cfg.consol_bars)
-            self.armed = {"sym": sym, "side": side, "leg": score, "vix": vix, "armed_at": now, "checked": None,
-                          "lo": float(cons["low"].min()), "hi": float(cons["high"].max())}
-            self.last_scan = f"setup in {sym} -> {side} (trend leg {score:.2f}%), waiting for a 1-minute candle to confirm"
-            self.log("scan: " + self.last_scan, now, kind="scan")
-            return
-        self.last_scan = f"setup in {sym} -> {side} (trend leg {score:.2f}%)"
-        self.log("scan: " + self.last_scan, now, kind="scan")
-        self.try_enter(now, sym, side, vix, score)
-
-    def history_bars(self, sym: str) -> pd.DataFrame:
-        """5-minute candles of the last few trading days (cached for the day)."""
-        if sym not in self.hist:
-            try:
-                df = self.c.history(self.ins["spot"][sym], 5, self.day - timedelta(days=1),
-                                    self.day - timedelta(days=14))
-                days = sorted({d for d in df.index.date if d < self.day})[-self.cfg.level_days:]
-                df = df[[d in days for d in df.index.date]]
-            except Exception as e:
-                self.log(f"{sym}: could not load past candles for the level ({e})")
-                df = pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
-            self.hist[sym] = df
-        return self.hist[sym]
-
-    def level_ok(self, sym: str, side: str, df: pd.DataFrame):
-        """CE: price just above the average low of the past days + today's consolidation.
-        PE: price just below the average high. Returns (ok, short text)."""
-        if not self.cfg.use_level:
-            return True, ""
-        hist = self.history_bars(sym)
-        if hist.empty:
-            return True, "no past candles, level check skipped"
-        cons = df.tail(self.cfg.consol_bars)
-        px, band = float(df["close"].iloc[-1]), self.cfg.level_band_pct / 100
-        if side == "CE":
-            lvl = float(pd.concat([hist["low"], cons["low"]]).mean())
-            ok = lvl <= px <= lvl * (1 + band)
-        else:
-            lvl = float(pd.concat([hist["high"], cons["high"]]).mean())
-            ok = lvl * (1 - band) <= px <= lvl
-        return ok, f"level {lvl:.0f}, price {px:.0f}"
-
-    def on_tick(self, now: datetime):
-        """Once a minute: a 5-minute setup is waiting, check the latest closed 1-minute candle."""
-        a, cfg = self.armed, self.cfg
-        if a is None or self.pos is not None or self.halted or now.second < 3:
-            return
-        minute = now.replace(second=0, microsecond=0)
-        if a["checked"] == minute:
-            return
-        a["checked"] = minute
-        if not (cfg.entry_start <= now.time() <= cfg.entry_end):
-            self.armed = None
-            return
-        df = self.c.intraday(self.ins["spot"][a["sym"]], 1)
-        if df.empty:
-            return
-        end = timedelta(minutes=1)
-        df = df[(df.index.date == self.day) & (df.index + end <= now.replace(tzinfo=None) + timedelta(seconds=5))]
-        if len(df) < 2 or df.index[-1] + end <= a["armed_at"].replace(tzinfo=None):
-            return                                           # no 1-minute candle has closed since the setup
-        last, prev = df.iloc[-1], df.iloc[-2]
-        c, o, pc = float(last["close"]), float(last["open"]), float(prev["close"])
-        if a["side"] == "CE":
-            broke, confirmed = c < a["lo"], c > o and c > pc
-        else:
-            broke, confirmed = c > a["hi"], c < o and c < pc
-        if broke:
-            self.armed = None
-            self.signal(now, a["sym"], "scan", c, a["side"], "setup_failed: 1-minute close beyond the range")
-            self.log(f"setup dropped: 1-minute close {c:.2f} is beyond the consolidation range", now, kind="scan")
-            return
-        if not confirmed:
-            return
-        self.armed = None
-        self.signal(now, a["sym"], "confirm", c, a["side"], "1-minute candle confirmed")
-        self.log(f"1-minute candle confirmed {a['side']} (close {c:.2f})", now, kind="scan")
-        self.try_enter(now, a["sym"], a["side"], a["vix"], a["leg"])
+            d = 1 if side == "CE" else -1                   # flip the sign so "higher" = with the trend
+            v, day_open = px * d, self.trend[sym]["open"] * d
+            if cfg.entry_mode == "consolidation":
+                if not self.box_signal(sym, side, px, d, day_open):
+                    continue
+                self.b30[sym] = []                          # this box is used up
+                what = "consolidation box, cheapest zone"
+            else:
+                best, worst = self.swing.get(sym, (v, v))
+                best, worst = (v, v) if v > best else (best, min(worst, v))
+                self.swing[sym] = (best, worst)
+                if (best - worst) / px * 100 < cfg.pullback_min_pct or (v - worst) / px * 100 < cfg.turn_pct:
+                    continue
+                self.swing[sym] = (v, v)                    # this pullback is used up
+                if worst <= day_open or (best - worst) / (best - day_open) > cfg.max_retrace:
+                    self.skip("pullback_too_deep")
+                    continue
+                what = "pullback over"
+            if not self.quiet_ok.get(sym, False):
+                self.skip("bar_range")
+                continue
+            vq = self.c.quotes([self.ins["vix"]]).get(self.ins["vix"])
+            if not vq:
+                continue
+            vix = float(vq["last_price"])
+            self.last_vix = round(vix, 2)
+            if not (cfg.vix_min <= vix <= cfg.vix_max):
+                self.skip("vix_out_of_band")
+                continue
+            leg = abs(px / self.trend[sym]["open"] - 1) * 100
+            self.last_scan = f"{sym}: {what} at {px:.2f} -> {side}"
+            self.log(self.last_scan, now, kind="scan")
+            self.try_enter(now, sym, side, vix, leg)
+            if self.pos is not None:
+                return
 
     def try_enter(self, now: datetime, sym: str, side: str, vix: float, leg: float):
         cfg = self.cfg
@@ -957,18 +979,25 @@ def run(engine: LiveEngine, opts: LiveOpts):
     next_scan = next_bar + timedelta(seconds=opts.bar_grace_sec)
     engine.log("Running. Ctrl+C to stop (an open paper position will be closed at the last bid).")
     engine.push_status(now, force=True)
+    try:
+        engine.on_bar_close(now)            # candles so far (and the trend, if started late)
+    except (requests.RequestException, RuntimeError) as e:
+        engine.log(f"data error, retrying: {e}", now, kind="error")
     status = "crashed"                      # replaced below on every clean exit path
     try:
         while True:
             now = now_ist()
-            engine.on_poll(now)
-            engine.on_tick(now)
-            if now >= next_scan:
-                engine.on_bar_close(now)
-                next_scan += BAR
-                engine.push_status(now, force=True)
-            else:
-                engine.push_status(now)
+            try:
+                engine.on_poll(now)
+                if now >= next_scan:
+                    next_scan += BAR
+                    engine.on_bar_close(now)
+                    engine.push_status(now, force=True)
+                else:
+                    engine.push_status(now)
+                engine.on_tick(now)
+            except (requests.RequestException, RuntimeError) as e:
+                engine.log(f"data error, retrying: {e}", now, kind="error")
             engine.flush()
             if time.time() - started > opts.max_runtime_min * 60:
                 engine.log("Runner time limit reached - closing any open position and stopping.", now)
@@ -1047,7 +1076,12 @@ def main():
         opts = replace(opts, max_spread_pct=a.max_spread)
     if a.no_continue:
         cfg = replace(cfg, continue_after_limit=False)
-    symbols = a.symbols or [s for s in settings.get("symbols", []) if s in LIVE_INDEX] or DEFAULT_SYMBOLS
+    symbols = a.symbols or DAY_SYMBOLS.get(now_ist().weekday())
+    if not symbols:
+        if not a.check:
+            print("No trading scheduled today (only Mon, Tue, Thu, Fri). Exiting.")
+            return
+        symbols = list(LIVE_INDEX)
 
     client = UpstoxClient(token)
     ins = load_instruments(symbols)
