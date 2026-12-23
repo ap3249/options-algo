@@ -112,10 +112,10 @@ def build_report(day: date, results: list[dict], summary: dict) -> str:
 
 
 def ask_gemini(report: str) -> str:
-    """Short AI opinion on the rule-based report. Returns '' if there is no key or the call fails."""
+    """Short AI opinion on the rule-based report. If it cannot run, returns the reason instead."""
     key = os.environ.get("GEMINI_API_KEY")
     if not key:
-        return ""
+        return "Not available: the GEMINI_API_KEY secret is not set."
     model = os.environ.get("GEMINI_MODEL") or "gemini-flash-latest"
     prompt = ("You review paper trades from an intraday index options bot. Use only the facts below, "
               "invent no numbers. In simple English give at most 5 short bullet points: the main mistake, "
@@ -129,7 +129,7 @@ def ask_gemini(report: str) -> str:
         return "".join(p.get("text", "") for p in parts).strip()
     except Exception as e:
         print(f"[gemini] skipped: {e}")
-        return ""
+        return f"Not available: {str(e)[:200]}"
 
 
 def save_review(store: Store, day_s: str, trades: list[dict], results: list[dict], ai: str):
