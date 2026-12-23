@@ -7,7 +7,8 @@ Live PAPER trading (forward test) of the options strategy on Upstox market data.
 Strategy rules (all in this one file):
   * runs only during market hours, squares off at 15:15, stops for the day at +10% / -8%
   * Mon/Tue trade NIFTY, Wed/Thu trade SENSEX, no trades on Friday
-  * at 10:15 the day's trend is decided ONCE and locked: UP -> only CE, DOWN -> only PE, unclear -> no trade
+  * from 10:15 the trend is read every 30 minutes (AI first, number rules as fallback): UP -> CE, DOWN -> PE,
+    SIDEWAYS -> PE near the top of the range, CE near its bottom, nothing in the middle. A change needs 2 equal readings
   * entry is read on the OPTION PREMIUM (LTP every 2 seconds): the premium must first FALL, then go flat
     (consolidate), and the buy happens at the cheap end of that flat box. No 1-minute candle confirmation.
   * India VIX band + 5-minute bar range must be neither too low nor too high
@@ -26,7 +27,8 @@ Environment variables
   UPSTOX_ACCESS_TOKEN    required. An Upstox "Analytics Token" (read-only, valid 1 year) is enough.
   SUPABASE_URL           optional. Project URL, e.g. https://abcd.supabase.co
   SUPABASE_SERVICE_KEY   optional. The service_role key. Keep it secret: never put it in the UI.
-  GROQ_API_KEY           optional. Lets the AI (Groq) read the morning chart and decide the day trend.
+  GEMINI_API_KEY         optional. Lets the AI (Gemini) read the index candles and decide the trend.
+  GROQ_API_KEY           optional. Same, with Groq (ai_provider "groq").
   ANTHROPIC_API_KEY      optional. Same, if ai_provider is set to "anthropic". Without a key the number rules decide.
   GITHUB_RUN_URL         optional. Stored with the run so the dashboard can link to the log.
 Without the Supabase variables the script still works and only writes local log / CSV files.
@@ -141,7 +143,11 @@ class Config:
     trend_min_move_pct: float = 0.15    # price must be at least this far from the day's open
     trend_mode: str = "ai"              # "ai" (Claude reads the morning chart), "rules" (numbers only), "both" (must agree)
     ai_min_confidence: int = 60         # below this the AI verdict counts as UNCLEAR
-    ai_provider: str = "groq"           # "groq" (GROQ_API_KEY) or "anthropic" (ANTHROPIC_API_KEY)
+    ai_provider: str = "gemini"         # "gemini", "groq" or "anthropic". If its key is missing, any key that is set is used
+    gemini_model: str = "gemini-flash-latest"
+    trend_recheck_min: int = 30         # read the trend again this often (0 = once at entry_start, then locked)
+    range_edge: float = 0.30            # SIDEWAYS: trade only in the top / bottom 30% of the range
+    range_min_pct: float = 0.15         # SIDEWAYS: range narrower than this (% of the index) is not traded
     ai_model: str = "llama-3.3-70b-versatile"   # a Groq model name; use a Claude model name with "anthropic"
     think_every_sec: int = 10           # how often the "what I am thinking" line is written to the activity log
     pullback_min_pct: float = 0.10      # bounce (down day) / dip (up day) needed before an entry
@@ -519,7 +525,10 @@ class LiveEngine:
         self.candbuf: list[dict] = []   # 5-minute index candles for the dashboard chart
         self.pushed: dict[str, object] = {}
         self.hist: dict[str, pd.DataFrame] = {}
-        self.trend: dict[str, dict] = {}   # symbol -> locked day trend
+        self.trend: dict[str, dict] = {}   # symbol -> current trend: state, support, resistance, open, inval, cut
+        self.flip: dict[str, str] = {}     # symbol -> a different reading that still needs a second confirmation
+        self.trend_jobs: dict[str, dict] = {}   # symbol -> AI question running in the background
+        self.last_side: dict[str, str] = {}
         self.swing: dict[str, tuple] = {}  # symbol -> (best price, worst price since), signed by side
         self.quiet_ok: dict[str, bool] = {}
         self.trend_try = 0.0
@@ -792,107 +801,190 @@ class LiveEngine:
                            "entry_ts": t["ts"].isoformat(), "mode": self.cfg.entry_mode})
         self.tests = still
 
-    # ---- AI reads the morning chart
+    # ---- AI reads the index candles
     AI_SYSTEM = (
         "You are an intraday index-trend analyst for a paper-trading bot. You get the previous daily candles and "
-        "today's 5-minute candles up to 10:15 IST for an Indian index. Decide the trend for the rest of the session. "
-        "The bot will only buy options in that direction (UP = calls only, DOWN = puts only, UNCLEAR = no trade), "
-        "so say UNCLEAR when the picture is sideways, choppy or conflicting. Reply with ONE JSON object and nothing "
-        "else: {\"trend\":\"UP|DOWN|UNCLEAR\",\"confidence\":0-100,\"reason\":\"2-3 plain sentences\","
-        "\"support\":number,\"resistance\":number,\"invalidation\":number}. invalidation = the index level that, "
-        "if crossed, proves your trend call wrong (above price for DOWN, below price for UP)."
+        "today's 5-minute candles so far for an Indian index. Decide the state for the next 30 to 60 minutes; recent "
+        "candles matter more than the morning. UP = the bot buys calls, DOWN = it buys puts, SIDEWAYS = price moves "
+        "inside a clear range (it buys puts near the top and calls near the bottom), UNCLEAR = wild or conflicting, "
+        "no trade. Take support and resistance from base candles: places where price paused in small candles or "
+        "turned and then moved away sharply, and that are not broken since. For SIDEWAYS they are the two edges of "
+        "the range. Reply with ONE JSON object and nothing else: {\"trend\":\"UP|DOWN|SIDEWAYS|UNCLEAR\","
+        "\"confidence\":0-100,\"reason\":\"2-3 plain sentences\",\"support\":number,\"resistance\":number,"
+        "\"invalidation\":number}. invalidation = the index level that, if crossed, proves an UP or DOWN call wrong "
+        "(above price for DOWN, below price for UP)."
     )
+    AI_KEYS = {"gemini": "GEMINI_API_KEY", "groq": "GROQ_API_KEY", "anthropic": "ANTHROPIC_API_KEY"}
 
-    def ask_ai(self, sym: str, first: pd.DataFrame, now: datetime):
-        groq = self.cfg.ai_provider.lower() != "anthropic"
-        env = "GROQ_API_KEY" if groq else "ANTHROPIC_API_KEY"
-        key = os.environ.get(env)
-        if not key:
-            self.log(f"AI trend: {env} is not set, using the rule-based trend", now, kind="ai")
-            return None
+    def ai_key(self):
+        """(provider, key): the chosen provider, or any other one whose key is set."""
+        want = self.cfg.ai_provider.lower()
+        for name in [want] + [n for n in self.AI_KEYS if n != want]:
+            key = os.environ.get(self.AI_KEYS.get(name, ""))
+            if key:
+                return name, key
+        return None, None
+
+    def ai_question(self, sym: str, bars: pd.DataFrame, now: datetime) -> str:
         try:
             dd = self.c.daily(self.ins["spot"][sym], self.day - timedelta(days=1), self.day - timedelta(days=12)).tail(5)
             daily = [f"{i:%Y-%m-%d} O{r.open:.2f} H{r.high:.2f} L{r.low:.2f} C{r.close:.2f}" for i, r in dd.iterrows()]
         except Exception:
             daily = []
-        bars = [f"{i:%H:%M} O{r.open:.2f} H{r.high:.2f} L{r.low:.2f} C{r.close:.2f}" for i, r in first.iterrows()]
-        user = (f"Index: {sym}. Date: {self.day:%A %d %b %Y}. India VIX: {self.last_vix}.\n"
+        rows = [f"{i:%H:%M} O{r.open:.2f} H{r.high:.2f} L{r.low:.2f} C{r.close:.2f}" for i, r in bars.iterrows()]
+        return (f"Index: {sym}. Date: {self.day:%A %d %b %Y}. India VIX: {self.last_vix}.\n"
                 f"Previous daily candles:\n" + ("\n".join(daily) or "not available") +
-                f"\n\nToday's 5-minute candles (09:15 to 10:15):\n" + "\n".join(bars))
-        if groq:                                            # Groq: OpenAI-compatible chat API
-            url, headers = "https://api.groq.com/openai/v1/chat/completions", {"Authorization": f"Bearer {key}"}
-            body = {"model": self.cfg.ai_model, "max_tokens": 700, "temperature": 0.2,
-                    "response_format": {"type": "json_object"},
-                    "messages": [{"role": "system", "content": self.AI_SYSTEM}, {"role": "user", "content": user}]}
-        else:
-            url, headers = "https://api.anthropic.com/v1/messages", {"x-api-key": key, "anthropic-version": "2023-06-01"}
-            body = {"model": self.cfg.ai_model, "max_tokens": 700, "system": self.AI_SYSTEM,
-                    "messages": [{"role": "user", "content": user}]}
-        for attempt in (1, 2):
+                f"\n\nToday's 5-minute candles so far:\n" + "\n".join(rows))
+
+    def ask_ai(self, provider: str, key: str, user: str, out: dict):
+        """Runs in a background thread, so an open position is still watched. Fills out["ai"] or out["error"]."""
+        cfg = self.cfg
+        models = [cfg.gemini_model, cfg.gemini_model, "gemini-3.5-flash-lite"] if provider == "gemini" else [cfg.ai_model] * 2
+        for n, model in enumerate(models):
             try:
+                if provider == "gemini":
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                    headers = {"x-goog-api-key": key}
+                    body = {"systemInstruction": {"parts": [{"text": self.AI_SYSTEM}]},
+                            "contents": [{"role": "user", "parts": [{"text": user}]}],
+                            "generationConfig": {"responseMimeType": "application/json"}}
+                elif provider == "groq":                    # OpenAI-compatible chat API
+                    url, headers = "https://api.groq.com/openai/v1/chat/completions", {"Authorization": f"Bearer {key}"}
+                    body = {"model": model, "max_tokens": 700, "temperature": 0.2,
+                            "response_format": {"type": "json_object"},
+                            "messages": [{"role": "system", "content": self.AI_SYSTEM}, {"role": "user", "content": user}]}
+                else:
+                    url, headers = "https://api.anthropic.com/v1/messages", {"x-api-key": key, "anthropic-version": "2023-06-01"}
+                    body = {"model": model, "max_tokens": 700, "system": self.AI_SYSTEM,
+                            "messages": [{"role": "user", "content": user}]}
                 r = requests.post(url, timeout=40, json=body, headers={**headers, "content-type": "application/json"})
                 r.raise_for_status()
-                if groq:
-                    txt = r.json()["choices"][0]["message"]["content"]
+                j = r.json()
+                if provider == "gemini":
+                    txt = "".join(x.get("text", "") for x in j["candidates"][0]["content"]["parts"])
+                elif provider == "groq":
+                    txt = j["choices"][0]["message"]["content"]
                 else:
-                    txt = "".join(b.get("text", "") for b in r.json().get("content", []) if b.get("type") == "text")
-                out = json.loads(txt[txt.index("{"): txt.rindex("}") + 1])
-                trend = str(out.get("trend", "")).upper()
-                if trend not in ("UP", "DOWN", "UNCLEAR"):
+                    txt = "".join(x.get("text", "") for x in j.get("content", []) if x.get("type") == "text")
+                ans = json.loads(txt[txt.index("{"): txt.rindex("}") + 1])
+                trend = str(ans.get("trend", "")).upper()
+                if trend not in ("UP", "DOWN", "SIDEWAYS", "UNCLEAR"):
                     raise ValueError(f"bad trend {trend!r}")
                 num = lambda x: float(x) if isinstance(x, (int, float)) else None
-                return {"trend": trend, "confidence": max(0, min(100, int(out.get("confidence", 0)))),
-                        "reason": str(out.get("reason", ""))[:500], "support": num(out.get("support")),
-                        "resistance": num(out.get("resistance")), "invalidation": num(out.get("invalidation"))}
+                out["ai"] = {"trend": trend, "confidence": int(num(ans.get("confidence")) or 0),
+                             "reason": str(ans.get("reason", ""))[:600], "support": num(ans.get("support")),
+                             "resistance": num(ans.get("resistance")), "invalidation": num(ans.get("invalidation")),
+                             "model": model}
+                return
             except Exception as e:
-                if attempt == 2:
-                    self.log(f"AI trend failed ({type(e).__name__}: {str(e)[:120]}), using the rule-based trend",
-                             now, kind="ai")
-                else:
-                    time.sleep(2)
-        return None
+                out["error"] = f"{type(e).__name__}: {str(e)[:120]}"
+                if n + 1 < len(models):
+                    time.sleep(3)
 
-    # ---- day trend: decided once, then locked
-    def decide_trend(self, now: datetime, sym: str, df: pd.DataFrame):
-        """Uses only candles finished by entry_start, so a restart gives the same answer."""
+    # ---- trend: read at entry_start, then again every trend_recheck_min
+    def trend_cut(self, now: datetime) -> datetime:
+        """The latest reading time that has passed. Fixed clock times, so a restart reads the same candles."""
+        start = datetime.combine(self.day, self.cfg.entry_start)
+        step = self.cfg.trend_recheck_min
+        last = min(now.replace(tzinfo=None), datetime.combine(self.day, self.cfg.entry_end))
+        if step <= 0 or last <= start:
+            return start
+        return start + timedelta(minutes=int((last - start).total_seconds() // 60 // step * step))
+
+    def decide_trend(self, now: datetime, sym: str, df: pd.DataFrame, cut: datetime):
+        """Number rules on the last hour, plus a background question to the AI. finish_trend() applies the answer."""
         cfg = self.cfg
-        cut = datetime.combine(self.day, cfg.entry_start)
-        first = df[df.index + BAR <= cut]
-        if first.empty or first.index[-1] + BAR < cut:
+        bars = df[df.index + BAR <= cut]
+        if bars.empty or bars.index[-1] + BAR < cut:
             return                                          # last candle not published yet: retry
-        day_open, last = float(first["open"].iloc[0]), float(first["close"].iloc[-1])
-        avg = float(first["close"].mean())
-        move = (last - day_open) / day_open * 100
-        rule_side = None
-        if move >= cfg.trend_min_move_pct and last > avg:
-            rule_side = "CE"
-        elif move <= -cfg.trend_min_move_pct and last < avg:
-            rule_side = "PE"
-        rule_txt = f"rules say {({'CE': 'UP', 'PE': 'DOWN', None: 'UNCLEAR'})[rule_side]} (open {day_open:.2f}, now {last:.2f}, {move:+.2f}%)"
-        ai = self.ask_ai(sym, first, now) if cfg.trend_mode in ("ai", "both") else None
-        meta = {"mode": cfg.trend_mode, "rules": rule_side, "open": day_open, "last": last,
-                "window": [first.index[0].tz_localize(IST).isoformat(), cut.replace(tzinfo=IST).isoformat()]}
-        inval = None
+        win = bars.tail(12)                                 # at 10:15 this is the whole first hour
+        first, last = float(win["open"].iloc[0]), float(win["close"].iloc[-1])
+        lo, hi, avg = float(win["low"].min()), float(win["high"].max()), float(win["close"].mean())
+        move = (last - first) / first * 100
+        steady = abs(last - first) >= 0.5 * (hi - lo)       # most of the hour's range went one way
+        rule = "SIDEWAYS"
+        if steady and move >= cfg.trend_min_move_pct and last > avg:
+            rule = "UP"
+        elif steady and move <= -cfg.trend_min_move_pct and last < avg:
+            rule = "DOWN"
+        job = {"cut": cut, "rule": rule, "lo": lo, "hi": hi, "last": last, "open": float(bars["open"].iloc[0]),
+               "rule_txt": f"rules say {rule} (last hour {move:+.2f}%, range {lo:.0f}-{hi:.0f})",
+               "t0": bars.index[0], "out": {}, "thread": None}
+        provider, key = self.ai_key()
+        if cfg.trend_mode in ("ai", "both"):
+            if key:
+                job["thread"] = threading.Thread(target=self.ask_ai, daemon=True,
+                                                 args=(provider, key, self.ai_question(sym, bars, now), job["out"]))
+                job["thread"].start()
+            else:
+                job["out"]["error"] = "no AI key is set"
+        self.trend_jobs[sym] = job
+
+    def poll_trend(self, now: datetime):
+        for sym, job in list(self.trend_jobs.items()):
+            if job["thread"] is None or not job["thread"].is_alive():
+                del self.trend_jobs[sym]
+                self.finish_trend(now, sym, job)
+
+    def finish_trend(self, now: datetime, sym: str, job: dict):
+        cfg, ai, last, cut = self.cfg, job["out"].get("ai"), job["last"], job["cut"]
+        meta = {"mode": cfg.trend_mode, "rules": job["rule"], "open": job["open"], "last": last,
+                "window": [job["t0"].tz_localize(IST).isoformat(), cut.replace(tzinfo=IST).isoformat()]}
+        sup, res, inval = job["lo"], job["hi"], None
         if ai is None:
-            side, src = rule_side, "rules" + (" (AI unavailable)" if cfg.trend_mode != "rules" else "")
+            state, src = job["rule"], "rules" + (" (AI unavailable)" if cfg.trend_mode != "rules" else "")
+            if cfg.trend_mode != "rules":
+                self.log(f"AI trend failed ({job['out'].get('error')}), using the number rules", now, kind="ai")
         else:
-            ai_side = ({"UP": "CE", "DOWN": "PE"}.get(ai["trend"]) if ai["confidence"] >= cfg.ai_min_confidence else None)
-            side = ai_side if cfg.trend_mode == "ai" or ai_side == rule_side else None
-            src = "AI" if cfg.trend_mode == "ai" else "AI + rules agree" if side else "AI and rules disagree"
-            meta["ai"] = ai
+            state = ai["trend"] if ai["confidence"] >= cfg.ai_min_confidence else "UNCLEAR"
+            src = "AI"
+            if cfg.trend_mode == "both":
+                src = "AI + rules agree" if state == job["rule"] else "AI and rules disagree"
+                state = state if state == job["rule"] else "UNCLEAR"
+            s_, r_ = ai["support"], ai["resistance"]
+            if s_ and r_ and s_ < last < r_:                # a nonsense range is replaced by the last hour's
+                sup, res = s_, r_
             inval = ai["invalidation"]
-            if inval is not None and not ((side == "PE" and inval > last) or (side == "CE" and inval < last)):
-                inval = None                                # a nonsense level is ignored
-            self.log(f"AI read the 5-minute chart (09:15-{cfg.entry_start:%H:%M}): {ai['trend']} with "
-                     f"{ai['confidence']}% confidence. {ai['reason']} Support {ai['support']}, resistance "
-                     f"{ai['resistance']}, invalidation {ai['invalidation']}. ({rule_txt})", now, kind="ai",
-                     meta={"price": last, **meta})
-        meta["source"], meta["invalidation"] = src, inval
-        self.trend[sym] = {"side": side, "open": day_open, "inval": inval}
-        name = {"CE": "UP -> only CE", "PE": "DOWN -> only PE", None: "UNCLEAR -> no trades today"}[side]
-        self.last_scan = f"{sym} day trend ({src}): {name}"
-        self.log(f"{self.last_scan}. {rule_txt}", now, kind="scan", meta={"price": last, **meta})
-        self.signal(now, sym, "trend", last, side, self.last_scan, meta=meta)
+            if inval is not None and not ((state == "DOWN" and inval > last) or (state == "UP" and inval < last)):
+                inval = None
+            meta["ai"] = ai
+            self.log(f"AI read the 5-minute chart until {cut:%H:%M}: {ai['trend']} with {ai['confidence']}% confidence. "
+                     f"{ai['reason']} Support {ai['support']}, resistance {ai['resistance']}, invalidation "
+                     f"{ai['invalidation']}. ({job['rule_txt']})", now, kind="ai", meta={"price": last, **meta})
+        cur = self.trend.get(sym)
+        if cur and cur["state"] not in (state, "PAUSED") and self.flip.get(sym) != state:
+            self.flip[sym], cur["cut"] = state, cut         # first different reading: wait for a second one
+            self.log(f"{sym}: trend reading changed from {cur['state']} to {state} ({src}). It is applied if the next "
+                     f"reading says the same. {job['rule_txt']}", now, kind="scan")
+            return
+        self.flip.pop(sym, None)
+        new = not cur or cur["state"] != state
+        self.trend[sym] = {"state": state, "support": sup, "resistance": res, "open": job["open"], "inval": inval, "cut": cut}
+        name = {"UP": "UP -> only CE", "DOWN": "DOWN -> only PE", "UNCLEAR": "UNCLEAR -> no trades until the next reading",
+                "SIDEWAYS": f"SIDEWAYS {sup:.0f}-{res:.0f} -> PE near the top, CE near the bottom"}[state]
+        self.last_scan = f"{sym} trend at {cut:%H:%M} ({src}): {name}"
+        meta.update({"source": src, "invalidation": inval, "state": state, "support": sup, "resistance": res})
+        self.log(f"{self.last_scan}. {job['rule_txt']}", now, kind="scan", meta={"price": last, **meta})
+        if new:
+            self.signal(now, sym, "trend", last, {"UP": "CE", "DOWN": "PE"}.get(state), self.last_scan, meta=meta)
+
+    def side_now(self, tr: dict, px: float):
+        """(side, why not): which option may be bought at this index price."""
+        if tr["state"] in ("UP", "DOWN"):
+            return ("CE" if tr["state"] == "UP" else "PE"), ""
+        if tr["state"] != "SIDEWAYS":
+            return None, ""
+        lo, hi, edge = tr["support"], tr["resistance"], self.cfg.range_edge
+        if (hi - lo) / px * 100 < self.cfg.range_min_pct:
+            return None, f"range {lo:.0f}-{hi:.0f} is too narrow"
+        pos = (px - lo) / (hi - lo)                         # 0 = support, 1 = resistance
+        if not -0.1 <= pos <= 1.1:
+            return None, f"price left the range {lo:.0f}-{hi:.0f}, waiting for the next trend reading"
+        if pos >= 1 - edge:
+            return "PE", ""
+        if pos <= edge:
+            return "CE", ""
+        return None, f"price is in the middle of the range {lo:.0f}-{hi:.0f}"
 
     # ---- every 5 minutes: chart candles and the "too quiet / too wild" check
     def on_bar_close(self, now: datetime):
@@ -911,8 +1003,10 @@ class LiveEngine:
             self.quiet_ok[s] = ok
             if not ok and self.cfg.entry_mode not in ("premium", "zone", "box_low"):
                 self.log(f"{s}: 5-minute range {rng:.3f}% outside limits, entries paused", now, kind="scan")
-            if s not in self.trend and now.time() >= self.cfg.entry_start:
-                self.decide_trend(now, s, df)
+            if now.time() >= self.cfg.entry_start and s not in self.trend_jobs:
+                cut = self.trend_cut(now)
+                if s not in self.trend or self.trend[s]["cut"] < cut:
+                    self.decide_trend(now, s, df, cut)
 
     # ---- 1-minute bars from the 2-second LTP
     def add_tick(self, sym: str, now: datetime, px: float):
@@ -1134,14 +1228,14 @@ class LiveEngine:
         c = self.watch.get(sym)
         if c:
             gap = abs(near[1]["strike"] - near[0]["strike"]) if len(near) > 1 else 0
-            if c["expiry"] == near[0]["expiry"] and abs(c["strike"] - spot) <= gap * (self.cfg.max_otm_steps + 1):
+            if c["side"] == side and c["expiry"] == near[0]["expiry"] and abs(c["strike"] - spot) <= gap * (self.cfg.max_otm_steps + 1):
                 return c
         pick = self.pick_contract(sym, side, near)
         if not pick:
             return None
-        self.watch[sym] = pick[0]
+        self.watch[sym] = {**pick[0], "side": side}
         self.log(f"{sym}: now watching the premium of {pick[0]['strike']:g} {side}", kind="scan")
-        return pick[0]
+        return self.watch[sym]
 
     def think(self, sym: str, now: datetime, side: str, note: str, px: float, box: dict | None):
         """One throttled 'what the bot is thinking' line for the activity log, plus the box for the chart."""
@@ -1204,6 +1298,7 @@ class LiveEngine:
     # ---- every 2 seconds: tick entry in the direction of the day trend
     def on_tick(self, now: datetime):
         cfg = self.cfg
+        self.poll_trend(now)
         if self.halted or self.pos is not None or not (cfg.entry_start <= now.time() <= cfg.entry_end):
             self.swing.clear()
             return
@@ -1213,24 +1308,30 @@ class LiveEngine:
             return
         for sym in self.symbols:
             if sym not in self.trend:
-                if time.time() - self.trend_try >= 10:
+                if sym not in self.trend_jobs and time.time() - self.trend_try >= 10:
                     self.trend_try = time.time()
                     self.on_bar_close(now)
                 continue
             tr = self.trend[sym]
-            side = tr["side"]
-            if side is None or tr.get("dead"):
-                continue
             key = self.ins["spot"][sym]
             px = float((self.c.quotes([key]).get(key) or {}).get("last_price") or 0)
             if px <= 0:
                 continue
             self.add_tick(sym, now, px)                     # keeps building bars during the cooldown too
+            side, why = self.side_now(tr, px)
+            if side is None:
+                if why:
+                    self.think(sym, now, "an entry", why, px, None)
+                continue
+            if self.last_side.get(sym) != side:             # pullback mode measures its swing per side
+                self.swing.pop(sym, None)
+                self.last_side[sym] = side
             inv = tr.get("inval")
             if inv and ((side == "PE" and px > inv) or (side == "CE" and px < inv)):
-                tr["dead"] = True
+                tr["state"], tr["inval"] = "PAUSED", None
+                self.flip.pop(sym, None)
                 self.log(f"{sym} crossed the AI invalidation level {inv:.2f} (LTP {px:.2f}): the trend call is "
-                         f"wrong, no more entries today", now, kind="ai", meta={"price": px, "level": inv})
+                         f"wrong, no entries until the next trend reading", now, kind="ai", meta={"price": px, "level": inv})
                 self.signal(now, sym, "invalidated", px, side, f"crossed {inv:.2f}", meta={"level": inv})
                 continue
             contract = None
