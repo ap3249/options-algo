@@ -112,14 +112,34 @@ def build_report(day: date, results: list[dict], summary: dict) -> str:
     return "\n".join(out)
 
 
+def chart_text(trades: list[dict], bars_by_trade: list, candles: list[dict]) -> str:
+    """The charts as numbers: index 5-minute candles and each option's 1-minute closes around the trade."""
+    out = ["INDEX 5-minute candles (time open high low close):"]
+    for c in candles:
+        out.append(f"{c['symbol']} {ist(c['ts']):%H:%M} {c['open']} {c['high']} {c['low']} {c['close']}")
+    out.append("OPTION PREMIUM 1-minute closes, from 15 minutes before entry to 5 after exit:")
+    for t, bars in zip(trades, bars_by_trade):
+        if bars is None or bars.empty:
+            continue
+        start, end = ist(t["entry_ts"]), ist(t["exit_ts"])
+        part = bars[(bars.index >= start - timedelta(minutes=15)) & (bars.index <= end + timedelta(minutes=5))]
+        out.append(f"{start:%H:%M:%S} {float(t['strike']):g} {t['side']} bought {t['entry_premium']} sold "
+                   f"{t['exit_premium']} at {end:%H:%M:%S}: " + ", ".join(f"{i:%H:%M}={v:g}" for i, v in part["close"].items()))
+    return "\n".join(out)
+
+
 def ask_gemini(report: str) -> str:
     """Short AI opinion on the rule-based report. If it cannot run, returns the reason instead."""
     key = os.environ.get("GEMINI_API_KEY")
     if not key:
         return "Not available: the GEMINI_API_KEY secret is not set."
-    prompt = ("You review paper trades from an intraday index options bot. Use only the facts below, "
-              "invent no numbers. In simple English give at most 5 short bullet points: the main mistake, "
-              "what worked, and what to check over more days.\n\n" + report)
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "strategy.md"), encoding="utf-8") as f:
+        strategy = f.read()
+    prompt = ("You review paper trades from an intraday index options bot. Use only the data below, "
+              "invent no numbers. Read the index candles and the premium closes as charts and judge the trades "
+              "against the intended strategy. In simple English give at most 8 short bullet points: where the "
+              "bot broke the strategy (name trade times), what worked, and what to check over more days.\n\n"
+              + strategy + "\n\n" + report)
     models = [os.environ.get("GEMINI_MODEL") or "gemini-flash-latest", "gemini-3.5-flash-lite"]
     error = ""
     for wait, model in zip((0, 10, 20, 0), (models[0], models[0], models[0], models[1])):
@@ -179,12 +199,12 @@ def main():
         print(f"No finished trades on {day_s}.")
         return
     summary = (get("daily_summary", {"trade_date": f"eq.{day_s}", "select": "*"}) or [{}])[0]
-    candles = get("candles", {"trade_date": f"eq.{day_s}", "select": "symbol,ts,open,close", "order": "ts.asc"})
+    candles = get("candles", {"trade_date": f"eq.{day_s}", "select": "symbol,ts,open,high,low,close", "order": "ts.asc"})
     tp = float(store.get_settings().get("tp_pct") or Config().tp_pct)
 
     client = UpstoxClient(os.environ["UPSTOX_ACCESS_TOKEN"])
     ins = load_instruments(sorted({t["symbol"] for t in trades}), tempfile.mkdtemp())
-    cache, results = {}, []
+    cache, results, used = {}, [], []
     for t in trades:
         key = next((c["key"] for c in ins["opts"][t["symbol"]][t["side"]]
                     if c["strike"] == float(t["strike"]) and c["expiry"].isoformat() == t["expiry"]), None)
@@ -196,10 +216,11 @@ def main():
                 print(f"[upstox] {key}: {e}")
                 cache[key] = None
         index = pd.DataFrame([c for c in candles if c["symbol"] == t["symbol"]])
+        used.append(cache.get(key))
         results.append(review_trade(t, cache.get(key), index, tp))
 
     text = build_report(day, results, summary)
-    ai = ask_gemini(text)
+    ai = ask_gemini(text + "\n\n" + chart_text(trades, used, candles))
     if ai:
         text += "\n\n## AI opinion (Gemini)\n\n" + ai
     save_review(store, day_s, trades, results, ai)
