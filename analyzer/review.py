@@ -173,17 +173,43 @@ def ask_gemini(report: str) -> str:
     return f"Not available: {error}"
 
 
-def save_review(store: Store, day_s: str, trades: list[dict], results: list[dict], ai: str, tests: list[dict]):
-    """One row per day in 'events', so no database change is needed."""
+def compact(bars) -> list:
+    """1-minute candles as [minute of the day, open, high, low, close]."""
+    if bars is None or bars.empty:
+        return []
+    return [[i.hour * 60 + i.minute] + [round(float(b[k]), 2) for k in ("open", "high", "low", "close")]
+            for i, b in bars.iterrows()]
+
+
+def opt_name(t: dict) -> str:
+    return f"{t['symbol']} {float(t['strike']):g} {t['side']}"
+
+
+def past_opinions(rows: list[dict]) -> str:
+    """The trader's own blind opinions with the results, for the AI."""
+    out = [f"{r['trade_date']} {r['trades']['side']}: {'would take' if r['take'] else 'would skip'} "
+           f"({', '.join(r['tags']) or 'no reason'}{'; ' + r['note'] if r['note'] else ''}) -> net {float(r['trades']['net_pnl']):+.0f}"
+           for r in rows if r.get("trades")]
+    return ("\n\nTHE TRADER'S OWN OPINIONS on earlier trades, given before seeing the result. Say which of his reasons "
+            "are proving right:\n" + "\n".join(out)) if out else ""
+
+
+def save_review(store: Store, day_s: str, trades: list[dict], results: list[dict], ai: str, tests: list[dict], charts: dict):
+    """Two rows per day in 'events': the review, and its charts (separate, because they are big)."""
     meta = {"type": "review", "day": day_s, "ai": ai, "net": sum(r["net"] for r in results), "tests": tests,
-            "trades": [{"name": r["name"], "net": r["net"], "good": r["good"], "bad": r["bad"],
+            "trades": [{"id": t["id"], "opt": opt_name(t), "symbol": t["symbol"], "side": t["side"],
+                        "entry_ts": t["entry_ts"], "exit_ts": t["exit_ts"], "entry": float(t["entry_premium"]),
+                        "exit": float(t["exit_premium"]), "name": r["name"], "net": r["net"], "good": r["good"], "bad": r["bad"],
                         "whatif": {str(k): [h, round(n, 2)] for k, (h, n) in r["whatif"].items()}}
-                       for r in results]}
-    store._req("DELETE", "events", {"kind": "eq.report", "meta->>type": "eq.review", "meta->>day": f"eq.{day_s}"})
-    ok = store._req("POST", "events", body={"run_id": trades[-1].get("run_id"), "ts": trades[-1]["exit_ts"],
-                                            "kind": "report", "message": f"Trade review for {day_s} saved",
-                                            "meta": meta})
-    print("[review] saved to Supabase" if ok is not None else "[review] could not save (see message above)")
+                       for t, r in zip(trades, results)]}
+    ok = True
+    for body, message in (({"type": "review_charts", "day": day_s, **charts}, f"Review charts for {day_s} saved"),
+                          (meta, f"Trade review for {day_s} saved")):      # last: the page waits for this one
+        store._req("DELETE", "events", {"kind": "eq.report", "meta->>type": f"eq.{body['type']}", "meta->>day": f"eq.{day_s}"})
+        done = store._req("POST", "events", body={"run_id": trades[-1].get("run_id"), "ts": trades[-1]["exit_ts"],
+                                                  "kind": "report", "message": message, "meta": body})
+        ok = ok and done is not None
+    print("[review] saved to Supabase" if ok else "[review] could not save (see message above)")
 
 
 def main():
@@ -220,17 +246,21 @@ def main():
 
     client = UpstoxClient(os.environ["UPSTOX_ACCESS_TOKEN"])
     ins = load_instruments(sorted({t["symbol"] for t in trades}), tempfile.mkdtemp())
+    today = day == datetime.now(IST).date()
+
+    def minutes(key):
+        try:
+            return client.intraday(key, 1) if today else client.history(key, 1, day, day)
+        except Exception as e:
+            print(f"[upstox] {key}: {e}")
+            return None
+
     cache, results, used = {}, [], []
     for t in trades:
         key = next((c["key"] for c in ins["opts"][t["symbol"]][t["side"]]
                     if c["strike"] == float(t["strike"]) and c["expiry"].isoformat() == t["expiry"]), None)
         if key and key not in cache:
-            try:
-                today = day == datetime.now(IST).date()
-                cache[key] = client.intraday(key, 1) if today else client.history(key, 1, day, day)
-            except Exception as e:
-                print(f"[upstox] {key}: {e}")
-                cache[key] = None
+            cache[key] = minutes(key)
         index = pd.DataFrame([c for c in candles if c["symbol"] == t["symbol"]])
         used.append(cache.get(key))
         results.append(review_trade(t, cache.get(key), index, tp))
@@ -238,10 +268,14 @@ def main():
     tests = group_tests(get("events", {"meta->>type": "eq.exit_test", "select": "meta", "order": "ts.asc",
                                        "and": f"(ts.gte.{day_s}T00:00:00+05:30,ts.lte.{day_s}T23:59:59+05:30)"}))
     text = build_report(day, results, summary, tests)
-    ai = ask_gemini(text + "\n\n" + chart_text(trades, used, candles))
+    charts = {"index": {s: compact(minutes(ins["spot"][s])) for s in sorted({t["symbol"] for t in trades})},
+              "opts": {opt_name(t): compact(b) for t, b in zip(trades, used)}}
+    opinions = store._req("GET", "trade_feedback", {"select": "trade_date,take,tags,note,trades(side,net_pnl)",
+                                                    "blind": "eq.true", "order": "trade_date.desc", "limit": "100"}) or []
+    ai = ask_gemini(text + "\n\n" + chart_text(trades, used, candles) + past_opinions(opinions))
     if ai:
         text += "\n\n## AI opinion (Gemini)\n\n" + ai
-    save_review(store, day_s, trades, results, ai, tests)
+    save_review(store, day_s, trades, results, ai, tests, charts)
     print(text)
     with open(f"review_{day_s}.md", "w", encoding="utf-8") as f:
         f.write(text + "\n")

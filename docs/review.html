@@ -26,6 +26,14 @@
   #day{width:auto}
   button.go{background:var(--accent);color:var(--accent-ink);border:0;margin-top:10px}
   .ai{white-space:pre-wrap}
+  svg{display:block;width:100%;height:auto;margin-top:8px}
+  svg text{fill:var(--muted);font-size:12px}
+  .chips{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
+  .chips button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+  .pick{display:flex;gap:10px;margin-top:12px}.pick button{flex:1;min-height:52px;font-weight:700;border-width:2px}
+  .pick .yes{border-color:var(--gain)}.pick .no{border-color:var(--loss)}
+  button{min-height:44px;cursor:pointer}button:disabled{opacity:.5}
+  .plain{border:0;background:none;text-decoration:underline;color:var(--muted)}
   [hidden]{display:none!important}
 </style>
 </head>
@@ -51,15 +59,121 @@
   var $ = function (s) { return document.querySelector(s); };
   var CFG = window.APP_CONFIG || {};
   var view = $("#view"), sel = $("#day"), reviews = [];
+  var FIRST_BLIND_DAY = "2026-12-24";               // results of earlier days were already seen
+  var TAGS = ["Near index level", "Good box low", "Premium rising", "Premium falling", "No clear box", "Against the trend", "Range too small", "Too late"];
+  var feedback = {}, charts = {}, skipped = {}, opened = {}, picked = [];
   function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); }
   function money(n) { return '<span class="' + (n > 0 ? "gain" : "loss") + '">' + (n > 0 ? "+" : "") + Math.round(n).toLocaleString("en-IN") + "</span>"; }
   function items(list, cls) { return list.map(function (x) { return '<li class="' + cls + '">' + esc(x) + "</li>"; }).join(""); }
 
+  function mins(ts) { var p = new Date(ts).toLocaleTimeString("en-GB", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit" }).split(":"); return +p[0] * 60 + +p[1]; }
+  function hm(m) { return String(Math.floor(m / 60)).padStart(2, "0") + ":" + String(m % 60).padStart(2, "0"); }
+  function isOpen(day) { try { return opened[day] || localStorage.getItem("review_open_" + day) === "1"; } catch (e) { return !!opened[day]; } }
+  function setOpen(day) { opened[day] = true; try { localStorage.setItem("review_open_" + day, "1"); } catch (e) {} }
+
+  // Candles between two minutes of the day. marks: [{m, p, text, color, up}], line: a dashed price line.
+  function chart(title, bars, from, to, marks, line) {
+    var b = (bars || []).filter(function (x) { return x[0] >= from && x[0] <= to; });
+    if (!b.length) return '<p class="muted">' + esc(title) + ": no candles saved.</p>";
+    var W = 360, H = 210, R = 48, T = 24, B = 20, step = (W - R) / (to - from + 1);
+    var ps = [];
+    b.forEach(function (x) { ps.push(x[2], x[3]); });
+    marks.forEach(function (k) { ps.push(k.p); });
+    if (line != null) ps.push(line);
+    var hi = Math.max.apply(null, ps), lo = Math.min.apply(null, ps), pad = (hi - lo) * 0.06 || 1; hi += pad; lo -= pad;
+    var X = function (m) { return (m - from + 0.5) * step; }, Y = function (p) { return T + (hi - p) / (hi - lo) * (H - T - B); };
+    var s = '<svg viewBox="0 0 ' + W + " " + H + '" role="img" aria-label="' + esc(title) + '"><text x="0" y="13">' + esc(title) + "</text>";
+    [0.1, 0.5, 0.9].forEach(function (f) { var p = lo + (hi - lo) * f; s += '<line x1="0" x2="' + (W - R) + '" y1="' + Y(p) + '" y2="' + Y(p) + '" stroke="var(--rule)"/><text x="' + (W - R + 5) + '" y="' + (Y(p) + 4) + '">' + (p > 1000 ? p.toFixed(0) : p.toFixed(1)) + "</text>"; });
+    var gap = to - from > 120 ? 60 : 15;
+    for (var m = Math.ceil(from / gap) * gap; m <= to; m += gap) if (X(m) < W - 16) s += '<text text-anchor="middle" x="' + Math.max(18, X(m)) + '" y="' + (H - 4) + '">' + hm(m) + "</text>";
+    b.forEach(function (x) {
+      var c = x[4] >= x[1] ? "var(--gain)" : "var(--loss)", w = Math.max(1, step * 0.66), y1 = Y(Math.max(x[1], x[4])), y2 = Y(Math.min(x[1], x[4]));
+      s += '<line x1="' + X(x[0]) + '" x2="' + X(x[0]) + '" y1="' + Y(x[2]) + '" y2="' + Y(x[3]) + '" stroke="' + c + '"/><rect x="' + (X(x[0]) - w / 2) + '" y="' + y1 + '" width="' + w + '" height="' + Math.max(1, y2 - y1) + '" fill="' + c + '"/>';
+    });
+    if (line != null) s += '<line x1="0" x2="' + (W - R) + '" y1="' + Y(line) + '" y2="' + Y(line) + '" stroke="var(--ink)" stroke-dasharray="5 4"/>';
+    marks.forEach(function (k) {
+      var end = X(k.m) > W - R - 60;
+      s += '<circle cx="' + X(k.m) + '" cy="' + Y(k.p) + '" r="5" fill="' + k.color + '" stroke="var(--surface)" stroke-width="2"/><text text-anchor="' + (end ? "end" : "start") + '" x="' + (X(k.m) + (end ? -9 : 9)) + '" y="' + (Y(k.p) + (k.up ? -7 : 16)) + '" style="fill:var(--ink)">' + k.text + "</text>";
+    });
+    return s + "</svg>";
+  }
+  function both(day, t, blind, whole) {
+    var c = charts[day] || { index: {}, opts: {} }, e = mins(t.entry_ts), x = mins(t.exit_ts);
+    // blind: the entry minute is left out, because its candle also holds prices from after the buy
+    var from = whole ? 555 : Math.max(555, e - 45), to = blind ? e - 1 : Math.min(930, x + 15);
+    if (to < from) to = from;
+    var win = t.net > 0;
+    var marks = blind ? [] : [{ m: e, p: t.entry, text: "Entry", color: "var(--ink)", up: !win }, { m: x, p: t.exit, text: "Exit", color: win ? "var(--gain)" : "var(--loss)", up: win }];
+    return chart(t.symbol + " (index), 1 min", c.index[t.symbol], from, to, [], null) +
+      chart(t.opt + " premium, 1 min" + (blind ? " (dashed: buy " + t.entry + ")" : ""), c.opts[t.opt], from, to, marks, blind ? t.entry : null);
+  }
+
+  // One trade at a time, without its result.
+  function ask(m, t, n) {
+    var whole = false;
+    picked = [];
+    view.innerHTML = '<div class="card"><h2>Trade ' + (n + 1) + " of " + m.trades.length + ": " + esc(t.name) + '</h2><span class="muted">Would you have taken this trade? Results stay hidden until you finish.</span><div id="charts"></div>' +
+      '<button type="button" class="plain" id="whole">Show from 09:15</button><div class="chips">' + TAGS.map(function (g) { return '<button type="button" aria-pressed="false">' + esc(g) + "</button>"; }).join("") + "</div>" +
+      '<input id="note" maxlength="300" placeholder="Your reason (optional)" aria-label="Your reason"><div class="pick"><button type="button" class="yes">I would take it</button><button type="button" class="no">I would skip it</button></div><p class="loss" id="saveErr" role="alert"></p></div>' +
+      '<p><button type="button" class="plain" id="next">No opinion, next trade</button> <button type="button" class="plain" id="open">Stop and show all results</button></p>';
+    var draw = function () { $("#charts").innerHTML = both(m.day, t, true, whole); };
+    draw();
+    $("#whole").onclick = function () { whole = !whole; this.textContent = whole ? "Show last 45 minutes" : "Show from 09:15"; draw(); };
+    view.querySelectorAll(".chips button").forEach(function (b) {
+      b.onclick = function () {
+        var on = b.getAttribute("aria-pressed") !== "true";
+        b.setAttribute("aria-pressed", on);
+        picked = picked.filter(function (g) { return g !== b.textContent; });
+        if (on) picked.push(b.textContent);
+      };
+    });
+    var lock = function (v) { view.querySelectorAll(".pick button").forEach(function (b) { b.disabled = v; }); };
+    var save = function (take) {
+      var row = { trade_id: t.id, trade_date: m.day, take: take, tags: picked, note: $("#note").value.trim(), blind: m.day >= FIRST_BLIND_DAY };
+      lock(true);
+      sb.from("trade_feedback").insert(row).then(function (r) {
+        if (r.error) { $("#saveErr").textContent = "Could not save: " + r.error.message; lock(false); return; }
+        feedback[t.id] = row; show(); window.scrollTo(0, 0);
+      });
+    };
+    view.querySelector(".yes").onclick = function () { save(true); };
+    view.querySelector(".no").onclick = function () { save(false); };
+    $("#next").onclick = function () { skipped[t.id] = true; show(); window.scrollTo(0, 0); };
+    $("#open").onclick = function () { setOpen(m.day); show(); };
+  }
+
+  // Your picks against the bot, over all loaded days. Only opinions given before the result count.
+  function score() {
+    var g = { all: [0, 0, 0], take: [0, 0, 0], skip: [0, 0, 0] }, tags = {};
+    var add = function (a, net) { a[0]++; if (net > 0) a[1]++; a[2] += net; };
+    reviews.forEach(function (m) {
+      m.trades.forEach(function (t) {
+        var f = feedback[t.id];
+        if (!f || !f.blind) return;
+        add(g.all, t.net); add(f.take ? g.take : g.skip, t.net);
+        f.tags.forEach(function (x) { var k = (f.take ? "Take: " : "Skip: ") + x; add(tags[k] || (tags[k] = [0, 0, 0]), t.net); });
+      });
+    });
+    if (!g.all[0]) return "";
+    var row = function (name, a) { return "<tr><td>" + esc(name) + "</td><td>" + a[0] + "</td><td>" + a[1] + "</td><td>" + money(a[2]) + "</td></tr>"; };
+    return '<div class="card"><h2>You against the bot</h2><table><tr><th>Trades</th><th>Count</th><th>Won</th><th>Net</th></tr>' +
+      row("All you judged", g.all) + row("You would take", g.take) + row("You would skip", g.skip) +
+      Object.keys(tags).sort().map(function (k) { return row(k, tags[k]); }).join("") +
+      '</table><p class="muted">A skip was right when that trade lost. Below about 50 trades this is mostly luck.</p></div>';
+  }
+
   function show() {
     var m = reviews.filter(function (x) { return x.day === sel.value; })[0];
     if (!m) { view.textContent = "No review for this date. Press Run review."; return; }
+    var ready = m.trades[0] && m.trades[0].id != null;          // reviews made before this feature have no charts
+    if (ready && !charts[m.day]) { view.textContent = "Loading charts..."; return loadCharts(m.day); }
+    if (ready && !isOpen(m.day)) {
+      for (var i = 0; i < m.trades.length; i++) if (!feedback[m.trades[i].id] && !skipped[m.trades[i].id]) return ask(m, m.trades[i], i);
+      setOpen(m.day);
+    }
     var html = '<div class="card"><h2>Day result: ' + money(m.net) + '</h2><span class="muted">' + m.trades.length + " trade(s)</span></div>";
     if (m.ai) html += '<div class="card"><h2>AI opinion (Gemini)</h2><div class="ai">' + esc(m.ai.replace(/\*\*/g, "")) + "</div></div>";
+    html += score();
     var sums = {};
     m.trades.forEach(function (t) {
       Object.keys(t.whatif).forEach(function (k) {
@@ -79,7 +193,8 @@
         m.tests.map(function (g) { return "<tr><td>" + esc(g.tp) + "% / " + esc(g.sl) + "%</td><td>" + esc(g.n) + "</td><td>" + esc(g.won) + "</td><td>" + money(g.net) + "</td></tr>"; }).join("") + "</table></div>";
     }
     m.trades.forEach(function (t) {
-      html += '<div class="card"><h2>' + esc(t.name) + " &middot; " + money(t.net) + "</h2><ul>" + items(t.good, "r") + items(t.bad, "w") + "</ul></div>";
+      var f = feedback[t.id];
+      html += '<div class="card"><h2>' + esc(t.name) + " &middot; " + money(t.net) + "</h2>" + (f ? "<p>You: <strong>" + (f.take ? "take" : "skip") + "</strong> " + esc(f.tags.concat(f.note || []).join(", ")) + "</p>" : "") + (ready ? both(m.day, t, false, false) : "") + "<ul>" + items(t.good, "r") + items(t.bad, "w") + "</ul></div>";
     });
     view.innerHTML = html;
   }
@@ -115,15 +230,33 @@
     }, 15000);
   }
 
-  var ids = {};
+  function loadCharts(day) {
+    sb.from("events").select("meta").eq("kind", "report").eq("meta->>type", "review_charts").eq("meta->>day", day).limit(1).then(function (r) {
+      if (r.error) { view.textContent = "Could not load the charts: " + r.error.message; return; }
+      charts[day] = (r.data[0] && r.data[0].meta) || { index: {}, opts: {} };
+      show();
+    });
+  }
+
+  var ids = {}, seen = {};
   function load(day, done) {
     if (!done) view.textContent = "Loading...";
+    sb.from("trade_feedback").select("*").order("trade_date", { ascending: false }).limit(1000).then(function (f) {
+      if (f.error) { view.textContent = "Could not load your opinions: " + f.error.message; return; }
+      f.data.forEach(function (x) { feedback[x.trade_id] = x; });
+      loadReviews(day, done);
+    });
+  }
+  function loadReviews(day, done) {
     sb.from("events").select("id, meta").eq("kind", "report").eq("meta->>type", "review").order("ts", { ascending: false }).limit(60)
       .then(function (r) {
         if (r.error) { view.textContent = "Could not load: " + r.error.message; return; }
         reviews = r.data.map(function (x) { return x.meta; });
         ids = {};
         r.data.forEach(function (x) { ids[x.meta.day] = x.id; });
+        if (done && ids[day] === seen[day]) return done();   // still waiting: leave the page as it is
+        if (done) delete charts[day];
+        seen = ids;
         sel.value = day || (reviews[0] && reviews[0].day) || new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
         show();
         if (done) done();
