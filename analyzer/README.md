@@ -7,3 +7,4 @@ The report is on the run's summary page and on `docs/review.html` (same login as
 Optional AI opinion: add the repository secret `GEMINI_API_KEY`.
 
 Note: in a public repository the report is visible to others.
+https://ap3249.github.io/options-algo/review.html
