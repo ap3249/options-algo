@@ -21,8 +21,9 @@
   li.r::before{content:"\2713";color:var(--gain)}li.w::before{content:"\2717";color:var(--loss)}
   table{width:100%;border-collapse:collapse}td,th{text-align:right;padding:5px;border-bottom:1px solid var(--rule)}
   td:first-child,th:first-child{text-align:left}
-  input,select,button{font:inherit;padding:9px;border-radius:8px;border:1px solid var(--rule);background:var(--surface);color:var(--ink)}
+  input,button{font:inherit;padding:9px;border-radius:8px;border:1px solid var(--rule);background:var(--surface);color:var(--ink)}
   input{width:100%;margin-top:8px}
+  #day{width:auto}
   button.go{background:var(--accent);color:var(--accent-ink);border:0;margin-top:10px}
   .ai{white-space:pre-wrap}
   [hidden]{display:none!important}
@@ -38,7 +39,7 @@
     <p class="loss" id="err" role="alert"></p>
   </form>
   <div id="app" hidden>
-    <p><select id="day" aria-label="Day"></select></p>
+    <p><input id="day" type="date" aria-label="Day"></p>
     <div id="view"></div>
   </div>
 </main>
@@ -54,7 +55,8 @@
   function items(list, cls) { return list.map(function (x) { return '<li class="' + cls + '">' + esc(x) + "</li>"; }).join(""); }
 
   function show() {
-    var m = reviews[sel.selectedIndex];
+    var m = reviews.filter(function (x) { return x.day === sel.value; })[0];
+    if (!m) { view.textContent = "No review for this date. Run the trade-review workflow with date " + sel.value + "."; return; }
     var html = '<div class="card"><h2>Day result: ' + money(m.net) + '</h2><span class="muted">' + m.trades.length + " trade(s)</span></div>";
     if (m.ai) html += '<div class="card"><h2>AI opinion (Gemini)</h2><div class="ai">' + esc(m.ai.replace(/\*\*/g, "")) + "</div></div>";
     var sums = {};
@@ -87,9 +89,9 @@
       .then(function (r) {
         if (r.error) { view.textContent = "Could not load: " + r.error.message; return; }
         reviews = r.data.map(function (x) { return x.meta; });
-        sel.hidden = !reviews.length;
-        sel.innerHTML = reviews.map(function (m) { return "<option>" + esc(m.day) + "</option>"; }).join("");
-        if (reviews.length) show(); else view.textContent = "No review yet. Run the trade-review workflow once.";
+        if (!reviews.length) { view.textContent = "No review yet. Run the trade-review workflow once."; return; }
+        sel.value = reviews[0].day;
+        show();
       });
   }
   var signedIn = null;
