@@ -83,7 +83,19 @@ def review_trade(t: dict, bars: pd.DataFrame | None, index: pd.DataFrame, tp: fl
     return {"name": name, "net": net, "good": good, "bad": bad, "whatif": whatif}
 
 
-def build_report(day: date, results: list[dict], summary: dict) -> str:
+def group_tests(rows: list[dict]) -> list[dict]:
+    """The bot's live target/stop comparisons, one line per pair."""
+    out = {}
+    for r in rows:
+        m = r["meta"]
+        g = out.setdefault((m["tp"], m["sl"]), {"tp": m["tp"], "sl": m["sl"], "n": 0, "won": 0, "net": 0.0})
+        g["n"] += 1
+        g["won"] += m["net"] > 0
+        g["net"] = round(g["net"] + m["net"], 2)
+    return [out[k] for k in sorted(out)]
+
+
+def build_report(day: date, results: list[dict], summary: dict, tests: list[dict] = ()) -> str:
     wins = [r["net"] for r in results if r["net"] > 0]
     losses = [r["net"] for r in results if r["net"] <= 0]
     out = [f"# Trade review {day:%d %b %Y}", "",
@@ -101,6 +113,10 @@ def build_report(day: date, results: list[dict], summary: dict) -> str:
             rows = [r["whatif"][sl] for r in checked]
             out.append(f"| {sl}% | {sum(h == 'TP' for h, _ in rows)} | {sum(h == 'SL' for h, _ in rows)} "
                        f"| {sum(n for _, n in rows):+,.0f} |")
+    if tests:
+        out += ["", "## Live target / stop comparison (same entries, real bid prices)", "",
+                "| Target / stop | Trades | Won | Net |", "|---|---|---|---|"]
+        out += [f"| {g['tp']:g}% / {g['sl']:g}% | {g['n']} | {g['won']} | {g['net']:+,.0f} |" for g in tests]
     for r in results:
         out += ["", f"## {r['name']}"]
         out += [f"- Right: {x}" for x in r["good"]] + [f"- Wrong: {x}" for x in r["bad"]]
@@ -157,9 +173,9 @@ def ask_gemini(report: str) -> str:
     return f"Not available: {error}"
 
 
-def save_review(store: Store, day_s: str, trades: list[dict], results: list[dict], ai: str):
+def save_review(store: Store, day_s: str, trades: list[dict], results: list[dict], ai: str, tests: list[dict]):
     """One row per day in 'events', so no database change is needed."""
-    meta = {"type": "review", "day": day_s, "ai": ai, "net": sum(r["net"] for r in results),
+    meta = {"type": "review", "day": day_s, "ai": ai, "net": sum(r["net"] for r in results), "tests": tests,
             "trades": [{"name": r["name"], "net": r["net"], "good": r["good"], "bad": r["bad"],
                         "whatif": {str(k): [h, round(n, 2)] for k, (h, n) in r["whatif"].items()}}
                        for r in results]}
@@ -219,11 +235,13 @@ def main():
         used.append(cache.get(key))
         results.append(review_trade(t, cache.get(key), index, tp))
 
-    text = build_report(day, results, summary)
+    tests = group_tests(get("events", {"meta->>type": "eq.exit_test", "select": "meta", "order": "ts.asc",
+                                       "and": f"(ts.gte.{day_s}T00:00:00+05:30,ts.lte.{day_s}T23:59:59+05:30)"}))
+    text = build_report(day, results, summary, tests)
     ai = ask_gemini(text + "\n\n" + chart_text(trades, used, candles))
     if ai:
         text += "\n\n## AI opinion (Gemini)\n\n" + ai
-    save_review(store, day_s, trades, results, ai)
+    save_review(store, day_s, trades, results, ai, tests)
     print(text)
     with open(f"review_{day_s}.md", "w", encoding="utf-8") as f:
         f.write(text + "\n")

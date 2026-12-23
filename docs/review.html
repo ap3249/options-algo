@@ -74,6 +74,10 @@
       html += '<div class="card"><h2>With a different stop-loss</h2><table><tr><th>Stop</th><th>Targets</th><th>Stops</th><th>Net</th></tr>' +
         keys.map(function (k) { var s = sums[k]; return "<tr><td>" + esc(k) + "%</td><td>" + s.tp + "</td><td>" + s.sl + "</td><td>" + money(s.net) + "</td></tr>"; }).join("") + "</table></div>";
     }
+    if (m.tests && m.tests.length) {
+      html += '<div class="card"><h2>Live target / stop comparison</h2><table><tr><th>Target / stop</th><th>Trades</th><th>Won</th><th>Net</th></tr>' +
+        m.tests.map(function (g) { return "<tr><td>" + esc(g.tp) + "% / " + esc(g.sl) + "%</td><td>" + esc(g.n) + "</td><td>" + esc(g.won) + "</td><td>" + money(g.net) + "</td></tr>"; }).join("") + "</table></div>";
+    }
     m.trades.forEach(function (t) {
       html += '<div class="card"><h2>' + esc(t.name) + " &middot; " + money(t.net) + "</h2><ul>" + items(t.good, "r") + items(t.bad, "w") + "</ul></div>";
     });

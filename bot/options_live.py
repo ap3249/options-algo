@@ -107,7 +107,7 @@ class Config:
     cooldown_bars: int = 3              # 5-minute bars to wait after an exit before the next entry (3 = 15 min)
 
     # day trend (decided once at entry_start) and tick entry, all in % of the index
-    entry_mode: str = "zone"            # "zone" (index resistance/support), "premium" (option falls, then flat box), "consolidation" (index box) or "pullback"
+    entry_mode: str = "zone"            # "zone" (index resistance/support), "premium" (option falls, then flat box), "consolidation" (index box), "pullback" or "box_low" (premium box, buy as it lifts off the low)
     # "zone" mode: all levels are read on the INDEX 1-minute chart, in % of the index
     react_min_pct: float = 0.03         # even a small turn from a level counts (about 8 NIFTY points)
     zone_width_pct: float = 0.03        # half width of the zone around the level (about 8 points)
@@ -129,6 +129,14 @@ class Config:
     opt_fall_box_mult: float = 3.0      # ...and at least this many times the height of the box that formed after it
     opt_fall_min_bars: int = 6          # the fall must take at least this many 1-minute bars (one candle is not a fall)
     opt_fall_max_single: float = 0.5    # no single candle may account for more than this share of the fall
+    # "box_low" mode: the option premium goes flat, comes to the low of that box and starts to lift
+    low_box_bars: int = 6               # finished 1-minute candles that make the box
+    low_box_min_range_pct: float = 3.0  # box narrower than this (% of premium): no room for a target
+    low_box_max_range_pct: float = 15.0 # wider than this: not a consolidation
+    low_box_zone: float = 0.35          # buy only in the lowest 35% of the box
+    low_box_lift: float = 0.10          # price must already be this share of the box above its recent low
+    # target/stop pairs (% of premium) tracked in parallel on every entry, for comparison only
+    test_exits: str = "2/2.75,3/3,5/3,7/5"
     zone_strong_touches: int = 2        # box with this many bounces off its cheap end = strong zone: no cooldown after a non-stop exit
     trend_min_move_pct: float = 0.15    # price must be at least this far from the day's open
     trend_mode: str = "ai"              # "ai" (Claude reads the morning chart), "rules" (numbers only), "both" (must agree)
@@ -192,6 +200,19 @@ class Config:
     sebi_pct: float = 0.0001
     stamp_buy_pct: float = 0.003
     gst_pct: float = 18.0
+
+
+def parse_exits(text: str) -> list[tuple[float, float]]:
+    """"5/3,7/5" -> [(5.0, 3.0), (7.0, 5.0)] as (target %, stop %). Bad entries are ignored."""
+    out = []
+    for part in str(text).split(","):
+        try:
+            tp, sl = (float(x) for x in part.split("/"))
+        except ValueError:
+            continue
+        if tp > 0 and sl > 0:
+            out.append((tp, sl))
+    return out
 
 
 def tick(p: float) -> float:
@@ -480,6 +501,8 @@ class LiveEngine:
         self.run_id = run_id
         self.equity = cfg.capital
         self.pos: dict | None = None
+        self.tests: list[dict] = []     # open target/stop comparisons, see test_exits
+        self.test_done: dict[tuple, list] = {}   # (target, stop) -> net results today
         self.trades: list[dict] = []
         self.realized = 0.0             # OFFICIAL P&L: frozen once the daily limit is hit
         self.shadow_realized = 0.0      # P&L of trades taken after the limit (record only)
@@ -736,6 +759,39 @@ class LiveEngine:
             elif self.realized + p["unrealized"] <= -self.loss_amt:
                 self.close_pos(now, bid, "DAY_STOP")
 
+    # ---- target/stop comparison: same entry, different exits, never touches the real paper P&L
+    def poll_tests(self, now: datetime, reason: str = ""):
+        """Checks all open comparisons against the live bid. `reason` closes them all at the last bid."""
+        if not self.tests:
+            return
+        try:
+            qs = self.c.quotes(sorted({t["key"] for t in self.tests}))
+        except (requests.RequestException, RuntimeError):
+            qs = {}
+        still = []
+        for t in self.tests:
+            bid = best_price(qs.get(t["key"]) or {}, "buy")
+            if bid > 0:
+                t["bid"] = bid
+            why = reason or ("EOD" if now.time() >= self.cfg.squareoff else "")
+            if not why and bid > 0:
+                if bid <= t["entry"] * (1 - t["sl"] / 100):
+                    why = "SL"
+                elif bid >= t["entry"] * (1 + t["tp"] / 100):
+                    why = "TP"
+                elif self.cfg.max_hold_min and (now - t["ts"]).total_seconds() >= self.cfg.max_hold_min * 60:
+                    why = "TIME"
+            if not why:
+                still.append(t)
+                continue
+            net = (t["bid"] - t["entry"]) * t["qty"] - charges(self.cfg, t["entry"] * t["qty"], t["bid"] * t["qty"])
+            self.test_done.setdefault((t["tp"], t["sl"]), []).append(net)
+            self.log(f"Test target {t['tp']:g}% / stop {t['sl']:g}%: entry {t['ts']:%H:%M:%S} @ {t['entry']} "
+                     f"-> {t['bid']} ({why}) net {net:+,.0f}", now, kind="info",
+                     meta={"type": "exit_test", "tp": t["tp"], "sl": t["sl"], "net": round(net, 2), "reason": why,
+                           "entry_ts": t["ts"].isoformat(), "mode": self.cfg.entry_mode})
+        self.tests = still
+
     # ---- AI reads the morning chart
     AI_SYSTEM = (
         "You are an intraday index-trend analyst for a paper-trading bot. You get the previous daily candles and "
@@ -853,7 +909,7 @@ class LiveEngine:
             rng = float(((win["high"] - win["low"]) / win["close"] * 100).median())
             ok = self.cfg.bar_range_min_pct <= rng <= self.cfg.bar_range_max_pct
             self.quiet_ok[s] = ok
-            if not ok and self.cfg.entry_mode not in ("premium", "zone"):
+            if not ok and self.cfg.entry_mode not in ("premium", "zone", "box_low"):
                 self.log(f"{s}: 5-minute range {rng:.3f}% outside limits, entries paused", now, kind="scan")
             if s not in self.trend and now.time() >= self.cfg.entry_start:
                 self.decide_trend(now, s, df)
@@ -977,6 +1033,40 @@ class LiveEngine:
         return True, (f"Premium fell {fall:.1f}% ({fall_pts / avg_bar:.0f}x a normal candle), flat box "
                       f"{lo:.2f}-{hi:.2f} ({zt}, {touches} bounces), price in the cheapest zone"), box
 
+    # ---- "box_low" mode: premium goes flat, dips to the low of the box, buy as it lifts
+    def box_low_signal(self, key: str, px: float):
+        """Returns (fire, note, box). All prices here are option premium."""
+        cfg, bars = self.cfg, self.b30.get(key, [])
+        n = cfg.low_box_bars
+        run = [bars[-1]]                                    # only an unbroken run of bars counts
+        for b in reversed(bars[:-1]):
+            if b[0] != run[0][0] - 1:
+                break
+            run.insert(0, b)
+        if len(run) <= n:
+            return False, f"Building 1-minute premium candles: {len(run)}/{n + 1}", None
+        w, cur = run[-n - 1:-1], run[-1]                    # finished candles make the box, the live one triggers
+        hi, lo = max(b[2] for b in w), min(b[3] for b in w)
+        rng = hi - lo
+        rng_pct = rng / lo * 100
+        if not (cfg.low_box_min_range_pct <= rng_pct <= cfg.low_box_max_range_pct):
+            return False, (f"Last {n} min premium range is {rng_pct:.1f}%, outside {cfg.low_box_min_range_pct:g}-"
+                           f"{cfg.low_box_max_range_pct:g}%: not a consolidation"), None
+        box = {"hi": round(hi, 2), "lo": round(lo, 2), "range_pct": round(rng_pct, 2)}
+        if abs(w[-1][4] - w[0][1]) > cfg.box_drift_max * rng:
+            return False, "Premium is still sliding, not a flat box", box
+        if cur[3] < lo:
+            return False, f"Premium broke below the box low {lo:.2f}: no buy", box
+        zone_top = lo + cfg.low_box_zone * rng
+        dip = min(w[-1][3], cur[3])                         # lowest price of the last finished and the live candle
+        if dip > zone_top:
+            return False, f"Flat box {lo:.2f}-{hi:.2f}: waiting for price to come to the low", box
+        if px < dip + cfg.low_box_lift * rng:
+            return False, f"Near the box low {lo:.2f}: waiting for the lift", box
+        if px > zone_top:
+            return False, f"Flat box {lo:.2f}-{hi:.2f}: price already left the low, not chasing", box
+        return True, f"Flat box {lo:.2f}-{hi:.2f}, lifting from the low {dip:.2f}", box
+
     def seed_premium(self, key: str, now: datetime):
         """Load today's 1-minute option candles, so a start/restart sees the earlier fall."""
         cur = int(now.timestamp() // 60)
@@ -1058,7 +1148,7 @@ class LiveEngine:
         if time.time() - self.last_think < self.cfg.think_every_sec:
             return
         self.last_think = time.time()
-        idx = "" if self.cfg.entry_mode == "premium" else f" | LTP {px:.2f}"
+        idx = "" if self.cfg.entry_mode in ("premium", "box_low") else f" | LTP {px:.2f}"
         self.log(f"{sym} watching for {side}: {note}{idx}", now, kind="think",
                  meta={"price": round(px, 2), "box": box})
         if box and self.cfg.entry_mode == "consolidation":     # the dashboard chart is in index points
@@ -1144,7 +1234,7 @@ class LiveEngine:
                 self.signal(now, sym, "invalidated", px, side, f"crossed {inv:.2f}", meta={"level": inv})
                 continue
             contract = None
-            if cfg.entry_mode == "premium":
+            if cfg.entry_mode in ("premium", "box_low"):
                 contract = self.watched(sym, side, px)
                 if contract is None:
                     continue
@@ -1177,6 +1267,12 @@ class LiveEngine:
                     self.think(sym, now, side, f"{contract['strike']:g} {side} @ {opx:.2f}: {note}", px, box)
                     continue
                 what = f"{contract['strike']:g} {side} premium fell and consolidated ({opx:.2f}), index"
+            elif cfg.entry_mode == "box_low":
+                fire, note, box = self.box_low_signal(okey, opx)
+                if not fire:
+                    self.think(sym, now, side, f"{contract['strike']:g} {side} @ {opx:.2f}: {note}", px, box)
+                    continue
+                what = f"{contract['strike']:g} {side} @ {opx:.2f}: {note}, index"
             elif cfg.entry_mode == "zone":
                 fire, note, box = zone
                 if not fire:
@@ -1200,7 +1296,7 @@ class LiveEngine:
                     self.skip("pullback_too_deep")
                     continue
                 what = "pullback over"
-            if cfg.entry_mode not in ("premium", "zone") and not self.quiet_ok.get(sym, False):   # index range filter
+            if cfg.entry_mode not in ("premium", "zone", "box_low") and not self.quiet_ok.get(sym, False):   # index range filter
                 self.skip("bar_range")
                 continue
             vq = self.c.quotes([self.ins["vix"]]).get(self.ins["vix"])
@@ -1216,7 +1312,7 @@ class LiveEngine:
             self.log(self.last_scan, now, kind="scan", meta={"price": px, "box": box if cfg.entry_mode != "pullback" else None})
             if cfg.entry_mode == "consolidation" and box:
                 self.signal(now, sym, "box", px, side, note, meta=box)
-            self.entry_box = box if cfg.entry_mode in ("premium", "zone") else None
+            self.entry_box = box if cfg.entry_mode in ("premium", "zone", "box_low") else None
             self.try_enter(now, sym, side, vix, leg, contract)
             if self.pos is not None:
                 if cfg.entry_mode == "zone":
@@ -1243,7 +1339,12 @@ class LiveEngine:
         ws.on("error", lambda e: errors.append(str(e)[:150]))
         ws.connect()
         try:
-            moved = up.wait(self.o.uptick_timeout_sec)
+            end = time.time() + self.o.uptick_timeout_sec
+            moved = False
+            while not moved and time.time() < end:          # keep the open comparisons priced while waiting
+                moved = up.wait(max(0.0, min(self.o.poll_sec, end - time.time())))
+                if not moved:
+                    self.poll_tests(now_ist())
         finally:
             ws.disconnect()
         if moved:
@@ -1312,6 +1413,8 @@ class LiveEngine:
                     "lots": nlots, "qty": qty, "entry_fill": entry_fill, "tp": tp, "sl": sl,
                     "entry_time": now, "vix": round(vix, 2), "leg_pct": round(leg, 2), "phase": phase,
                     "zone_strong": bool((self.entry_box or {}).get("strong"))}
+        self.tests += [{"key": c["key"], "entry": entry_fill, "bid": entry_fill, "qty": qty, "ts": now, "tp": tp_, "sl": sl_}
+                       for tp_, sl_ in parse_exits(cfg.test_exits)]
         if phase == "official":
             self.ntr += 1
         else:
@@ -1337,6 +1440,9 @@ class LiveEngine:
             lines.append(f"all trades: wins {(t.net_pnl > 0).sum()} / losses {(t.net_pnl <= 0).sum()} | "
                          f"charges {t.charges.sum():,.2f}")
             lines.append("exits: " + ", ".join(f"{k}={v}" for k, v in t.exit_reason.value_counts().items()))
+        for (tp, sl), nets in sorted(self.test_done.items()):
+            lines.append(f"test target {tp:g}% / stop {sl:g}%: {len(nets)} trade(s), {sum(n > 0 for n in nets)} won, "
+                         f"net {sum(nets):+,.0f}")
         if self.skips:
             lines.append("skipped: " + ", ".join(f"{k}={v}" for k, v in self.skips.items()))
         lines.append("PAPER TRADING ONLY - no real orders were placed.")
@@ -1406,6 +1512,7 @@ def run(engine: LiveEngine, opts: LiveOpts):
             now = now_ist()
             try:
                 engine.on_poll(now)
+                engine.poll_tests(now)
                 if now >= next_scan:
                     next_scan += BAR
                     engine.on_bar_close(now)
@@ -1434,6 +1541,7 @@ def run(engine: LiveEngine, opts: LiveOpts):
     finally:
         if status == "crashed":
             engine.log("Run ended with an error - see the GitHub Actions log.", now_ist(), kind="error")
+        engine.poll_tests(now_ist(), reason="RUN_END")
         engine.report(now_ist())
         engine.finished = True
         engine.push_status(now_ist(), force=True)
