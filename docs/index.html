@@ -250,7 +250,7 @@
   var REASONS = {
     no_trend_leg: "No clear up or down move before the pause",
     price_not_in_zone: "Price is not in the buy zone of the range",
-    no_day_trend: "No clear trend in the first hour, so no trades today",
+    no_day_trend: "No clear trend",
     against_day_trend: "Setup goes against the day trend",
     against_trend: "Bigger trend points the other way",
     away_from_level: "Price is too far from the 5-day average level",
@@ -451,7 +451,7 @@
     s += "</svg>";
     var lg = '<span><i class="sw" style="background:var(--gain)"></i>5-minute candles</span>' + (trail.length ? '<span><i class="sw" style="background:var(--ink)"></i>live price (sampled)</span>' : "") +
       (m.window ? '<span><i class="sw" style="background:var(--accent);opacity:.25"></i>candles the AI read</span>' : "") + (box ? '<span><i class="sw" style="background:var(--warn);opacity:.5"></i>30-second box</span><span><i class="sw" style="background:var(--accent);opacity:.5"></i>buy zone</span>' : "") +
-      (ai ? '<span>dashed lines: AI support, resistance, invalidation</span>' : "") + ((o.markers || []).length ? "<span>▲ entry · ✕ exit · ◆ trend locked · ! invalidated</span>" : "");
+      (ai ? '<span>dashed lines: AI support, resistance, invalidation</span>' : "") + ((o.markers || []).length ? "<span>▲ entry · ✕ exit · ◆ trend change · ! invalidated</span>" : "");
     return s + '<div class="legend">' + lg + "</div>";
   }
   function chartMarkers(D, until) {
@@ -462,7 +462,7 @@
       if (e.kind === "trade" && /ENTRY/.test(e.message)) out.push({ t: e.t, p: mm.spot != null ? Number(mm.spot) : idxAt(D, e.t), type: "entry", side: mm.side, i: i, label: "Entry " + (mm.side || "") });
       else if (e.kind === "trade" && /EXIT/.test(e.message)) out.push({ t: e.t, p: idxAt(D, e.t), type: "exit", side: mm.side, i: i, label: "Exit " + (mm.reason || "") });
       else if (e.kind === "ai" && mm.level != null) out.push({ t: e.t, p: idxAt(D, e.t), type: "inval", i: i, label: "AI invalidation crossed" });
-      else if (e.kind === "scan" && mm.source) out.push({ t: e.t, p: mm.last != null ? Number(mm.last) : idxAt(D, e.t), type: "trend", i: i, label: "Day trend locked" });
+      else if (e.kind === "scan" && mm.source) out.push({ t: e.t, p: mm.last != null ? Number(mm.last) : idxAt(D, e.t), type: "trend", i: i, label: "Trend reading" });
     });
     return out;
   }
@@ -470,16 +470,16 @@
   /* ---------- trend card + activity log (clickable) ---------- */
   function trendCard(D) {
     var g = D.trend;
-    if (!g) return '<div class="card"><div class="row"><span class="pill">Day trend not decided yet</span></div><p class="note" style="margin-top:8px">The bot reads the first hour (09:15 to 10:15 IST) once, asks the AI which way the day is going, and then trades only that way: calls on an up day, puts on a down day. Until then it just collects candles.</p></div>';
-    var m = g.meta || {}, ai = m.ai, side = g.side;
-    var pill = side === "CE" ? '<span class="pill gain">UP day: calls (CE) only</span>' : side === "PE" ? '<span class="pill loss">DOWN day: puts (PE) only</span>' : '<span class="pill warn">Unclear: no trades today</span>';
-    var h = '<div class="card"><div class="row">' + pill + '<span class="note">Locked at ' + esc(hhmm(g.t)) + (m.source ? " · decided by " + esc(m.source) : "") + "</span></div>";
+    if (!g) return '<div class="card"><div class="row"><span class="pill">Day trend not decided yet</span></div><p class="note" style="margin-top:8px">From 10:15 IST the bot reads the index every 30 minutes: calls when it goes up, puts when it goes down, both edges of the range when it is sideways. Until then it just collects candles.</p></div>';
+    var m = g.meta || {}, ai = m.ai, state = (m.state || (g.side === "CE" ? "UP" : g.side === "PE" ? "DOWN" : "UNCLEAR"));
+    var pill = state === "UP" ? '<span class="pill gain">UP: calls (CE) only</span>' : state === "DOWN" ? '<span class="pill loss">DOWN: puts (PE) only</span>' : state === "SIDEWAYS" ? '<span class="pill">SIDEWAYS ' + esc(px2(m.support)) + " to " + esc(px2(m.resistance)) + ": PE near the top, CE near the bottom</span>" : '<span class="pill warn">Unclear: no trades until the next reading</span>';
+    var h = '<div class="card"><div class="row">' + pill + '<span class="note">Since ' + esc(hhmm(g.t)) + (m.source ? " · decided by " + esc(m.source) : "") + "</span></div>";
     if (ai) {
       h += '<div style="margin-top:12px"><div class="row"><strong>AI read: ' + esc(ai.trend) + '</strong><span class="note">' + esc(ai.confidence) + '% sure</span></div><div class="conf"><i style="width:' + Math.max(0, Math.min(100, Number(ai.confidence))) + '%"></i></div><p>' + esc(ai.reason) + "</p>" +
-        '<dl class="kv"><dt>Support</dt><dd>' + esc(ai.support == null ? "–" : px2(ai.support)) + "</dd><dt>Resistance</dt><dd>" + esc(ai.resistance == null ? "–" : px2(ai.resistance)) + "</dd><dt>Invalidation</dt><dd>" + esc(ai.invalidation == null ? "–" : px2(ai.invalidation)) + " <span class=\"note\">if the index crosses this, the call is wrong and entries stop</span></dd>" +
-        "<dt>Rules said</dt><dd>" + esc(m.rules === "CE" ? "UP" : m.rules === "PE" ? "DOWN" : "UNCLEAR") + (m.open != null ? ' <span class="note">(open ' + esc(px2(m.open)) + ", at 10:15 " + esc(px2(m.last)) + ")</span>" : "") + "</dd></dl></div>";
+        '<dl class="kv"><dt>Support</dt><dd>' + esc(ai.support == null ? "–" : px2(ai.support)) + "</dd><dt>Resistance</dt><dd>" + esc(ai.resistance == null ? "–" : px2(ai.resistance)) + "</dd><dt>Invalidation</dt><dd>" + esc(ai.invalidation == null ? "–" : px2(ai.invalidation)) + " <span class=\"note\">if the index crosses this, the call is wrong and entries stop until the next reading</span></dd>" +
+        "<dt>Rules said</dt><dd>" + esc(m.rules === "CE" ? "UP" : m.rules === "PE" ? "DOWN" : m.rules || "UNCLEAR") + (m.open != null ? ' <span class="note">(open ' + esc(px2(m.open)) + ", at the reading " + esc(px2(m.last)) + ")</span>" : "") + "</dd></dl></div>";
     } else h += '<p class="note" style="margin-top:8px">' + esc(g.note || "Decided from the numbers only (no AI answer).") + "</p>";
-    if (D.inval.length) h += '<div class="banner bad" style="margin-top:12px">The AI invalidation level was crossed at ' + esc(hhmm(D.inval[0].t)) + ". The trend call proved wrong, so there are no more entries today.</div>";
+    if (D.inval.length && D.inval[D.inval.length - 1].t >= g.t) h += '<div class="banner bad" style="margin-top:12px">The AI invalidation level was crossed at ' + esc(hhmm(D.inval[D.inval.length - 1].t)) + ". The trend call proved wrong, so there are no entries until the next reading.</div>";
     return h + "</div>";
   }
   var LOGF = "all", LOGD = null;
@@ -525,8 +525,8 @@
     $("#mPrev").disabled = SNAP.pos === 0; $("#mNext").disabled = SNAP.pos === SNAP.list.length - 1;
     var ex = '<div class="quote">' + esc(e.message) + "</div>";
     if (mm.ai) ex += trendCardFromMeta(mm, e);
-    else if (D.trend && e.t >= D.trend.t) { var tm = D.trend; ex += '<p class="note">Day trend at that time: <strong>' + esc(tm.side === "CE" ? "UP, calls only" : tm.side === "PE" ? "DOWN, puts only" : "unclear, no trades") + "</strong>" + (tm.meta && tm.meta.source ? " (" + esc(tm.meta.source) + ")" : "") + "</p>"; }
-    else ex += '<p class="note">The day trend had not been decided yet at that time (it is locked at 10:15 IST).</p>';
+    else if (D.signals.some(function (g) { return g.kind === "trend" && e.t >= g.t; })) { var tm = D.signals.filter(function (g) { return g.kind === "trend" && e.t >= g.t; }).pop(); ex += '<p class="note">Day trend at that time: <strong>' + esc(tm.meta && tm.meta.state === "SIDEWAYS" ? "SIDEWAYS, both edges" : tm.side === "CE" ? "UP, calls only" : tm.side === "PE" ? "DOWN, puts only" : "unclear, no trades") + "</strong>" + (tm.meta && tm.meta.source ? " (" + esc(tm.meta.source) + ")" : "") + "</p>"; }
+    else ex += '<p class="note">The day trend had not been decided yet at that time (the first reading is at 10:15 IST).</p>';
     var kv = [];
     if (box) kv.push(["30-second box", px2(box.lo) + " to " + px2(box.hi) + " (" + Number(box.range_pct).toFixed(3) + "% wide, " + px2(box.hi - box.lo) + " points)"]);
     if (e.kind === "trade") { if (mm.spot != null) kv.push(["Index at entry", px2(mm.spot)]); if (mm.strike != null) kv.push(["Option", mm.sym + " " + mm.strike + " " + (mm.side || "")]); if (mm.price != null) kv.push(["Option price", px2(mm.price)]); if (mm.reason) kv.push(["Exit reason", mm.reason]); }
@@ -537,8 +537,8 @@
   }
   function trendCardFromMeta(m, e) {
     var ai = m.ai;
-    return '<div class="card" style="margin-top:12px"><div class="row"><span class="pill ' + (ai.trend === "UP" ? "gain" : ai.trend === "DOWN" ? "loss" : "warn") + '">AI read: ' + esc(ai.trend) + '</span><span class="note">' + esc(ai.confidence) + '% sure · it was shown the candles from 09:15 to 10:15</span></div><div class="conf"><i style="width:' + Math.max(0, Math.min(100, Number(ai.confidence))) + '%"></i></div><p>' + esc(ai.reason) + "</p>" +
-      '<dl class="kv"><dt>Support</dt><dd>' + esc(ai.support == null ? "–" : px2(ai.support)) + "</dd><dt>Resistance</dt><dd>" + esc(ai.resistance == null ? "–" : px2(ai.resistance)) + "</dd><dt>Invalidation</dt><dd>" + esc(ai.invalidation == null ? "–" : px2(ai.invalidation)) + "</dd><dt>Rules said</dt><dd>" + esc(m.rules === "CE" ? "UP" : m.rules === "PE" ? "DOWN" : "UNCLEAR") + "</dd></dl></div>";
+    return '<div class="card" style="margin-top:12px"><div class="row"><span class="pill ' + (ai.trend === "UP" ? "gain" : ai.trend === "DOWN" ? "loss" : "warn") + '">AI read: ' + esc(ai.trend) + '</span><span class="note">' + esc(ai.confidence) + '% sure · it was shown the day\'s candles up to that time</span></div><div class="conf"><i style="width:' + Math.max(0, Math.min(100, Number(ai.confidence))) + '%"></i></div><p>' + esc(ai.reason) + "</p>" +
+      '<dl class="kv"><dt>Support</dt><dd>' + esc(ai.support == null ? "–" : px2(ai.support)) + "</dd><dt>Resistance</dt><dd>" + esc(ai.resistance == null ? "–" : px2(ai.resistance)) + "</dd><dt>Invalidation</dt><dd>" + esc(ai.invalidation == null ? "–" : px2(ai.invalidation)) + "</dd><dt>Rules said</dt><dd>" + esc(m.rules === "CE" ? "UP" : m.rules === "PE" ? "DOWN" : m.rules || "UNCLEAR") + "</dd></dl></div>";
   }
   function stepSnap(d) { if (SNAP && SNAP.list[SNAP.pos + d] != null) { SNAP.pos += d; renderSnap(); } }
   $("#mClose").addEventListener("click", closeSnap);
@@ -702,9 +702,11 @@
     ["max_hold_min", "Maximum holding time (min)", "number", "Exit if the target is not reached by then. 0 = off."],
     ["tp_pct", "Take profit (% of option price)", "number", ""],
     ["sl_pct", "Stop loss (% of option price)", "number", ""],
-    ["trend_mode", "Day trend decided by", "select:ai,rules,both", "ai = Claude reads the first hour. rules = numbers only. both = they must agree."],
-    ["ai_provider", "AI provider", "select:groq,anthropic", "groq needs the GROQ_API_KEY secret, anthropic needs ANTHROPIC_API_KEY."],
-    ["ai_model", "AI model name", "text", "Must match the provider. Groq example: llama-3.3-70b-versatile. If it is wrong, the bot falls back to the rules."],
+    ["trend_mode", "Day trend decided by", "select:both,ai,rules", "both = AI and number rules must agree (rules alone if the AI is down). ai = the AI decides. rules = numbers only."],
+    ["trend_recheck_min", "Read the trend again every (min)", "number", "30 by default. A change needs two equal readings. 0 = once at the start, then locked."],
+    ["range_edge", "Sideways: trade zone (share of the range)", "number", "0.30 = only the top and bottom 30%."],
+    ["ai_provider", "AI provider", "select:gemini,groq,anthropic", "gemini uses the GEMINI_API_KEY secret. If the chosen key is missing, another one that is set is used."],
+    ["ai_model", "AI model name", "text", "Only for groq and anthropic. Groq example: llama-3.3-70b-versatile. If it is wrong, the bot falls back to the rules."],
     ["ai_min_confidence", "AI minimum confidence (%)", "number", "Below this the AI verdict counts as unclear."],
     ["trend_min_move_pct", "Rule trend: minimum move from the open (%)", "number", ""],
     ["entry_mode", "Entry style", "select:zone,box_low,premium,consolidation,pullback", "box_low = the option's own price goes flat, comes to the low of that box and starts to lift. premium = the option's own price falls, goes flat, then buy in the cheap end of the flat part. consolidation = same on the index. pullback = bounce, then turn."],
@@ -736,7 +738,7 @@
     ["bar_range_max_pct", "Candle size maximum (%)", "number", "Larger = too wild."],
     ["max_spread_pct", "Max option bid-ask gap (%)", "number", ""],
     ["min_opt_volume", "Min option volume", "number", ""],
-    ["entry_start", "Trend decided / first entry time", "time", "IST. The day trend is locked at this time."],
+    ["entry_start", "Trend decided / first entry time", "time", "IST. The first trend reading is at this time."],
     ["entry_end", "Last entry time", "time", "IST."]
   ];
   function fieldInput(f, v) {

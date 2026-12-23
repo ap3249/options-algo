@@ -7,7 +7,7 @@ Live PAPER trading (forward test) of the options strategy on Upstox market data.
 Strategy rules (all in this one file):
   * runs only during market hours, squares off at 15:15, stops for the day at +10% / -8%
   * Mon/Tue trade NIFTY, Wed/Thu trade SENSEX, no trades on Friday
-  * from 10:15 the trend is read every 30 minutes (AI first, number rules as fallback): UP -> CE, DOWN -> PE,
+  * from 10:15 the trend is read every 30 minutes (AI and number rules must agree, rules alone if the AI is down): UP -> CE, DOWN -> PE,
     SIDEWAYS -> PE near the top of the range, CE near its bottom, nothing in the middle. A change needs 2 equal readings
   * entry is read on the OPTION PREMIUM (LTP every 2 seconds): the premium must first FALL, then go flat
     (consolidate), and the buy happens at the cheap end of that flat box. No 1-minute candle confirmation.
@@ -141,7 +141,7 @@ class Config:
     test_exits: str = "2/2.75,3/3,5/3,7/5"
     zone_strong_touches: int = 2        # box with this many bounces off its cheap end = strong zone: no cooldown after a non-stop exit
     trend_min_move_pct: float = 0.15    # price must be at least this far from the day's open
-    trend_mode: str = "ai"              # "ai" (Claude reads the morning chart), "rules" (numbers only), "both" (must agree)
+    trend_mode: str = "both"            # "both" (AI and rules must agree; rules alone if the AI is down), "ai", "rules"
     ai_min_confidence: int = 60         # below this the AI verdict counts as UNCLEAR
     ai_provider: str = "gemini"         # "gemini", "groq" or "anthropic". If its key is missing, any key that is set is used
     gemini_model: str = "gemini-flash-latest"
