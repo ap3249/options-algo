@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trade review</title>
+<style>
+  :root{--bg:#F5F4EE;--surface:#fff;--ink:#17221F;--muted:#65726D;--rule:#DCDFD6;--accent:#0F4C3F;--accent-ink:#fff;--gain:#1B7A4A;--loss:#B2362D}
+  @media (prefers-color-scheme:dark){:root{--bg:#0F1513;--surface:#161E1B;--ink:#E4EBE7;--muted:#93A19B;--rule:#27322E;--accent:#4DB596;--accent-ink:#0B1210;--gain:#52C288;--loss:#F0796F}}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif}
+  main{max-width:720px;margin:0 auto;padding:16px}
+  h1{font-size:20px;margin:0}h2{font-size:15px;margin:0 0 6px}
+  .card{background:var(--surface);border:1px solid var(--rule);border-radius:10px;padding:14px;margin-top:12px}
+  .top{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+  .muted,a{color:var(--muted)}
+  .gain{color:var(--gain)}.loss{color:var(--loss)}
+  ul{list-style:none;margin:0;padding:0}
+  li{padding-left:22px;position:relative;margin:4px 0}
+  li::before{position:absolute;left:0;font-weight:700}
+  li.r::before{content:"\2713";color:var(--gain)}li.w::before{content:"\2717";color:var(--loss)}
+  table{width:100%;border-collapse:collapse}td,th{text-align:right;padding:5px;border-bottom:1px solid var(--rule)}
+  td:first-child,th:first-child{text-align:left}
+  input,select,button{font:inherit;padding:9px;border-radius:8px;border:1px solid var(--rule);background:var(--surface);color:var(--ink)}
+  input{width:100%;margin-top:8px}
+  button.go{background:var(--accent);color:var(--accent-ink);border:0;margin-top:10px}
+  .ai{white-space:pre-wrap}
+  [hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+  <div class="top"><h1>Trade review</h1><a href="index.html">Dashboard</a></div>
+  <form id="login" class="card" hidden>
+    <input id="email" type="email" placeholder="Email" autocomplete="username" required>
+    <input id="password" type="password" placeholder="Password" autocomplete="current-password" required>
+    <button class="go" type="submit">Sign in</button>
+    <p class="loss" id="err" role="alert"></p>
+  </form>
+  <div id="app" hidden>
+    <p><select id="day" aria-label="Day"></select></p>
+    <div id="view"></div>
+  </div>
+</main>
+<script src="config.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+<script>
+(function () {
+  var $ = function (s) { return document.querySelector(s); };
+  var CFG = window.APP_CONFIG || {};
+  var view = $("#view"), sel = $("#day"), reviews = [];
+  function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); }
+  function money(n) { return '<span class="' + (n > 0 ? "gain" : "loss") + '">' + (n > 0 ? "+" : "") + Math.round(n).toLocaleString("en-IN") + "</span>"; }
+  function items(list, cls) { return list.map(function (x) { return '<li class="' + cls + '">' + esc(x) + "</li>"; }).join(""); }
+
+  function show() {
+    var m = reviews[sel.selectedIndex];
+    var html = '<div class="card"><h2>Day result: ' + money(m.net) + '</h2><span class="muted">' + m.trades.length + " trade(s)</span></div>";
+    if (m.ai) html += '<div class="card"><h2>AI opinion (Gemini)</h2><div class="ai">' + esc(m.ai.replace(/\*\*/g, "")) + "</div></div>";
+    var sums = {};
+    m.trades.forEach(function (t) {
+      Object.keys(t.whatif).forEach(function (k) {
+        var s = sums[k] || (sums[k] = { tp: 0, sl: 0, net: 0 });
+        if (t.whatif[k][0] === "TP") s.tp++;
+        if (t.whatif[k][0] === "SL") s.sl++;
+        s.net += t.whatif[k][1];
+      });
+    });
+    var keys = Object.keys(sums).sort(function (a, b) { return a - b; });
+    if (keys.length) {
+      html += '<div class="card"><h2>With a different stop-loss</h2><table><tr><th>Stop</th><th>Targets</th><th>Stops</th><th>Net</th></tr>' +
+        keys.map(function (k) { var s = sums[k]; return "<tr><td>" + esc(k) + "%</td><td>" + s.tp + "</td><td>" + s.sl + "</td><td>" + money(s.net) + "</td></tr>"; }).join("") + "</table></div>";
+    }
+    m.trades.forEach(function (t) {
+      html += '<div class="card"><h2>' + esc(t.name) + " &middot; " + money(t.net) + "</h2><ul>" + items(t.good, "r") + items(t.bad, "w") + "</ul></div>";
+    });
+    view.innerHTML = html;
+  }
+  sel.addEventListener("change", show);
+
+  if (!window.supabase || !CFG.SUPABASE_URL) { view.textContent = "Setup is missing: check config.js."; $("#app").hidden = false; return; }
+  var sb = window.supabase.createClient(CFG.SUPABASE_URL, CFG.SUPABASE_ANON_KEY);
+
+  function load() {
+    view.textContent = "Loading...";
+    sb.from("events").select("meta").eq("kind", "report").eq("meta->>type", "review").order("ts", { ascending: false }).limit(60)
+      .then(function (r) {
+        if (r.error) { view.textContent = "Could not load: " + r.error.message; return; }
+        reviews = r.data.map(function (x) { return x.meta; });
+        sel.hidden = !reviews.length;
+        sel.innerHTML = reviews.map(function (m) { return "<option>" + esc(m.day) + "</option>"; }).join("");
+        if (reviews.length) show(); else view.textContent = "No review yet. Run the trade-review workflow once.";
+      });
+  }
+  var signedIn = null;
+  sb.auth.onAuthStateChange(function (_e, session) {
+    var now = !!session;
+    if (now === signedIn) return;
+    signedIn = now;
+    $("#login").hidden = now; $("#app").hidden = !now;
+    if (now) setTimeout(load, 0);
+  });
+  $("#login").addEventListener("submit", function (e) {
+    e.preventDefault(); $("#err").textContent = "";
+    sb.auth.signInWithPassword({ email: $("#email").value.trim(), password: $("#password").value })
+      .then(function (r) { if (r.error) $("#err").textContent = r.error.message; });
+  });
+})();
+</script>
+</body>
+</html>

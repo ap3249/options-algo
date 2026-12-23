@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Post-trade review: reads one day from Supabase and says what went right and wrong. Read-only."""
+"""Post-trade review: reads one day from Supabase, says what went right and wrong, saves it for review.html."""
 from __future__ import annotations
 
 import argparse
@@ -9,6 +9,7 @@ import tempfile
 from datetime import date, datetime, time as dtime, timedelta
 
 import pandas as pd
+import requests
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bot"))
 from options_live import IST, Store, UpstoxClient, charges, Config, load_instruments  # noqa: E402
@@ -110,6 +111,40 @@ def build_report(day: date, results: list[dict], summary: dict) -> str:
     return "\n".join(out)
 
 
+def ask_gemini(report: str) -> str:
+    """Short AI opinion on the rule-based report. Returns '' if there is no key or the call fails."""
+    key = os.environ.get("GEMINI_API_KEY")
+    if not key:
+        return ""
+    model = os.environ.get("GEMINI_MODEL") or "gemini-flash-latest"
+    prompt = ("You review paper trades from an intraday index options bot. Use only the facts below, "
+              "invent no numbers. In simple English give at most 5 short bullet points: the main mistake, "
+              "what worked, and what to check over more days.\n\n" + report)
+    try:
+        r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                          headers={"x-goog-api-key": key},
+                          json={"contents": [{"parts": [{"text": prompt}]}]}, timeout=60)
+        r.raise_for_status()
+        parts = r.json()["candidates"][0]["content"]["parts"]
+        return "".join(p.get("text", "") for p in parts).strip()
+    except Exception as e:
+        print(f"[gemini] skipped: {e}")
+        return ""
+
+
+def save_review(store: Store, day_s: str, trades: list[dict], results: list[dict], ai: str):
+    """One row per day in 'events', so no database change is needed."""
+    meta = {"type": "review", "day": day_s, "ai": ai, "net": sum(r["net"] for r in results),
+            "trades": [{"name": r["name"], "net": r["net"], "good": r["good"], "bad": r["bad"],
+                        "whatif": {str(k): [h, round(n, 2)] for k, (h, n) in r["whatif"].items()}}
+                       for r in results]}
+    store._req("DELETE", "events", {"kind": "eq.report", "meta->>type": "eq.review", "meta->>day": f"eq.{day_s}"})
+    ok = store._req("POST", "events", body={"run_id": trades[-1].get("run_id"), "ts": trades[-1]["exit_ts"],
+                                            "kind": "report", "message": f"Trade review for {day_s} saved",
+                                            "meta": meta})
+    print("[review] saved to Supabase" if ok is not None else "[review] could not save (see message above)")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--date", default="", help="YYYY-MM-DD, default: latest day with trades")
@@ -159,6 +194,10 @@ def main():
         results.append(review_trade(t, cache.get(key), index, tp))
 
     text = build_report(day, results, summary)
+    ai = ask_gemini(text)
+    if ai:
+        text += "\n\n## AI opinion (Gemini)\n\n" + ai
+    save_review(store, day_s, trades, results, ai)
     print(text)
     with open(f"review_{day_s}.md", "w", encoding="utf-8") as f:
         f.write(text + "\n")
