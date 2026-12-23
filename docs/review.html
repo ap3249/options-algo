@@ -39,7 +39,8 @@
     <p class="loss" id="err" role="alert"></p>
   </form>
   <div id="app" hidden>
-    <p><input id="day" type="date" aria-label="Day"></p>
+    <p><input id="day" type="date" aria-label="Day"> <button class="go" id="run" type="button">Run review</button></p>
+    <p class="muted" id="msg" role="status"></p>
     <div id="view"></div>
   </div>
 </main>
@@ -56,7 +57,7 @@
 
   function show() {
     var m = reviews.filter(function (x) { return x.day === sel.value; })[0];
-    if (!m) { view.textContent = "No review for this date. Run the trade-review workflow with date " + sel.value + "."; return; }
+    if (!m) { view.textContent = "No review for this date. Press Run review."; return; }
     var html = '<div class="card"><h2>Day result: ' + money(m.net) + '</h2><span class="muted">' + m.trades.length + " trade(s)</span></div>";
     if (m.ai) html += '<div class="card"><h2>AI opinion (Gemini)</h2><div class="ai">' + esc(m.ai.replace(/\*\*/g, "")) + "</div></div>";
     var sums = {};
@@ -83,15 +84,56 @@
   if (!window.supabase || !CFG.SUPABASE_URL) { view.textContent = "Setup is missing: check config.js."; $("#app").hidden = false; return; }
   var sb = window.supabase.createClient(CFG.SUPABASE_URL, CFG.SUPABASE_ANON_KEY);
 
-  function load() {
-    view.textContent = "Loading...";
-    sb.from("events").select("meta").eq("kind", "report").eq("meta->>type", "review").order("ts", { ascending: false }).limit(60)
+  var msg = $("#msg"), poll = null, KEY = "gh_review_token";
+  function token() { try { return localStorage.getItem(KEY) || ""; } catch (e) { return ""; } }
+  function setToken(v) { try { if (v) localStorage.setItem(KEY, v); else localStorage.removeItem(KEY); } catch (e) {} }
+
+  $("#run").addEventListener("click", function () {
+    var day = sel.value, t = token();
+    if (!t) {
+      t = (window.prompt("Paste a GitHub token (fine-grained, only this repository, Actions: Read and write). It stays in this browser.") || "").trim();
+      if (!t) return;
+      setToken(t);
+    }
+    msg.textContent = "Starting...";
+    fetch("https://api.github.com/repos/" + CFG.GITHUB_REPO + "/actions/workflows/trade-review.yml/dispatches", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + t, Accept: "application/vnd.github+json" },
+      body: JSON.stringify({ ref: "main", inputs: { date: day } })
+    }).then(function (r) {
+      if (!r.ok) {
+        if (r.status === 401 || r.status === 403 || r.status === 404) setToken("");
+        msg.textContent = "Could not start (GitHub " + r.status + "). Check the token and try again.";
+        return;
+      }
+      wait(day);
+    }).catch(function (e) { msg.textContent = "Could not reach GitHub: " + e.message; });
+  });
+
+  function wait(day) {
+    var before = ids[day], tries = 0;
+    msg.textContent = "Running. This takes 1-3 minutes...";
+    clearInterval(poll);
+    poll = setInterval(function () {
+      load(day, function () {
+        if (ids[day] && ids[day] !== before) { clearInterval(poll); msg.textContent = "Review updated."; }
+        else if (++tries >= 20) { clearInterval(poll); msg.textContent = "No new review yet. There may be no trades on this date, or the run failed: check GitHub Actions."; }
+      });
+    }, 15000);
+  }
+
+  var ids = {};
+  function load(day, done) {
+    if (!done) view.textContent = "Loading...";
+    sb.from("events").select("id, meta").eq("kind", "report").eq("meta->>type", "review").order("ts", { ascending: false }).limit(60)
       .then(function (r) {
         if (r.error) { view.textContent = "Could not load: " + r.error.message; return; }
         reviews = r.data.map(function (x) { return x.meta; });
-        if (!reviews.length) { view.textContent = "No review yet. Run the trade-review workflow once."; return; }
-        sel.value = reviews[0].day;
+        ids = {};
+        r.data.forEach(function (x) { ids[x.meta.day] = x.id; });
+        sel.value = day || (reviews[0] && reviews[0].day) || new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
         show();
+        if (done) done();
       });
   }
   var signedIn = null;
@@ -100,7 +142,7 @@
     if (now === signedIn) return;
     signedIn = now;
     $("#login").hidden = now; $("#app").hidden = !now;
-    if (now) setTimeout(load, 0);
+    if (now) setTimeout(function () { load(); }, 0);
   });
   $("#login").addEventListener("submit", function (e) {
     e.preventDefault(); $("#err").textContent = "";
