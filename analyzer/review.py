@@ -6,6 +6,7 @@ import argparse
 import os
 import sys
 import tempfile
+import time
 from datetime import date, datetime, time as dtime, timedelta
 
 import pandas as pd
@@ -116,20 +117,24 @@ def ask_gemini(report: str) -> str:
     key = os.environ.get("GEMINI_API_KEY")
     if not key:
         return "Not available: the GEMINI_API_KEY secret is not set."
-    model = os.environ.get("GEMINI_MODEL") or "gemini-flash-latest"
     prompt = ("You review paper trades from an intraday index options bot. Use only the facts below, "
               "invent no numbers. In simple English give at most 5 short bullet points: the main mistake, "
               "what worked, and what to check over more days.\n\n" + report)
-    try:
-        r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                          headers={"x-goog-api-key": key},
-                          json={"contents": [{"parts": [{"text": prompt}]}]}, timeout=60)
-        r.raise_for_status()
-        parts = r.json()["candidates"][0]["content"]["parts"]
-        return "".join(p.get("text", "") for p in parts).strip()
-    except Exception as e:
-        print(f"[gemini] skipped: {e}")
-        return f"Not available: {str(e)[:200]}"
+    models = [os.environ.get("GEMINI_MODEL") or "gemini-flash-latest", "gemini-3.5-flash-lite"]
+    error = ""
+    for wait, model in zip((0, 10, 20, 0), (models[0], models[0], models[0], models[1])):
+        time.sleep(wait)
+        try:
+            r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                              headers={"x-goog-api-key": key},
+                              json={"contents": [{"parts": [{"text": prompt}]}]}, timeout=60)
+            r.raise_for_status()
+            parts = r.json()["candidates"][0]["content"]["parts"]
+            return "".join(p.get("text", "") for p in parts).strip()
+        except Exception as e:
+            error = str(e)[:200]
+            print(f"[gemini] {model} failed: {error}")
+    return f"Not available: {error}"
 
 
 def save_review(store: Store, day_s: str, trades: list[dict], results: list[dict], ai: str):
