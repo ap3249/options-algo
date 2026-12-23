@@ -88,30 +88,19 @@
   if (!window.supabase || !CFG.SUPABASE_URL) { view.textContent = "Setup is missing: check config.js."; $("#app").hidden = false; return; }
   var sb = window.supabase.createClient(CFG.SUPABASE_URL, CFG.SUPABASE_ANON_KEY);
 
-  var msg = $("#msg"), poll = null, KEY = "gh_review_token";
-  function token() { try { return localStorage.getItem(KEY) || ""; } catch (e) { return ""; } }
-  function setToken(v) { try { if (v) localStorage.setItem(KEY, v); else localStorage.removeItem(KEY); } catch (e) {} }
+  var msg = $("#msg"), poll = null;
+  try { localStorage.removeItem("gh_review_token"); } catch (e) {}   // the token now lives in Supabase
 
   $("#run").addEventListener("click", function () {
-    var day = sel.value, t = token();
-    if (!t) {
-      t = (window.prompt("Paste a GitHub token (fine-grained, only this repository, Actions: Read and write). It stays in this browser.") || "").trim();
-      if (!t) return;
-      setToken(t);
-    }
-    msg.textContent = "Starting...";
-    fetch("https://api.github.com/repos/" + CFG.GITHUB_REPO + "/actions/workflows/trade-review.yml/dispatches", {
-      method: "POST",
-      headers: { Authorization: "Bearer " + t, Accept: "application/vnd.github+json" },
-      body: JSON.stringify({ ref: "main", inputs: { date: day } })
-    }).then(function (r) {
-      if (!r.ok) {
-        if (r.status === 401 || r.status === 403 || r.status === 404) setToken("");
-        msg.textContent = "Could not start (GitHub " + r.status + "). Check the token and try again.";
-        return;
-      }
-      wait(day);
-    }).catch(function (e) { msg.textContent = "Could not reach GitHub: " + e.message; });
+    var day = sel.value, btn = $("#run");
+    btn.disabled = true; msg.textContent = "Starting...";
+    sb.functions.invoke("run-review", { body: { date: day } }).then(function (r) {
+      if (!r.error) return wait(day);
+      var res = r.error.context;
+      return (res && res.json ? res.json().catch(function () { return {}; }) : Promise.resolve({})).then(function (j) {
+        msg.textContent = "Could not start: " + (j.error || r.error.message);
+      });
+    }).then(function () { btn.disabled = false; });
   });
 
   function wait(day) {
