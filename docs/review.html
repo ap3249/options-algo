@@ -114,7 +114,7 @@
     picked = [];
     view.innerHTML = '<div class="card"><h2>Trade ' + (n + 1) + " of " + m.trades.length + ": " + esc(t.name) + '</h2><span class="muted">Would you have taken this trade? Results stay hidden until you finish.</span><div id="charts"></div>' +
       '<button type="button" class="plain" id="whole">Show from 09:15</button><div class="chips">' + TAGS.map(function (g) { return '<button type="button" aria-pressed="false">' + esc(g) + "</button>"; }).join("") + "</div>" +
-      '<input id="note" maxlength="300" placeholder="Your reason (optional)" aria-label="Your reason"><div class="pick"><button type="button" class="yes">I would take it</button><button type="button" class="no">I would skip it</button></div><p class="loss" id="saveErr" role="alert"></p></div>' +
+      '<input id="note" maxlength="300" placeholder="Your reason (optional)" aria-label="Your reason"><div class="pick"><button type="button" class="yes">I would take it</button><button type="button" class="no">I would skip it</button></div><div class="pick"><button type="button" class="cond">Only if... (write what you wait for)</button></div><p class="loss" id="saveErr" role="alert"></p></div>' +
       '<p><button type="button" class="plain" id="next">No opinion, next trade</button> <button type="button" class="plain" id="open">Stop and show all results</button></p>';
     var draw = function () { $("#charts").innerHTML = both(m.day, t, true, whole); };
     draw();
@@ -128,8 +128,9 @@
       };
     });
     var lock = function (v) { view.querySelectorAll(".pick button").forEach(function (b) { b.disabled = v; }); };
-    var save = function (take) {
-      var row = { trade_id: t.id, trade_date: m.day, take: take, tags: picked, note: $("#note").value.trim(), blind: m.day >= FIRST_BLIND_DAY };
+    var save = function (take, cond) {
+      if (cond && !$("#note").value.trim() && !picked.length) { $("#saveErr").textContent = "Write what you would wait for."; $("#note").focus(); return; }
+      var row = { trade_id: t.id, trade_date: m.day, take: take, conditional: !!cond, tags: picked, note: $("#note").value.trim(), blind: m.day >= FIRST_BLIND_DAY };
       lock(true);
       sb.from("trade_feedback").insert(row).then(function (r) {
         if (r.error) { $("#saveErr").textContent = "Could not save: " + r.error.message; lock(false); return; }
@@ -138,28 +139,51 @@
     };
     view.querySelector(".yes").onclick = function () { save(true); };
     view.querySelector(".no").onclick = function () { save(false); };
+    view.querySelector(".cond").onclick = function () { save(false, true); };
     $("#next").onclick = function () { skipped[t.id] = true; show(); window.scrollTo(0, 0); };
     $("#open").onclick = function () { setOpen(m.day); show(); };
   }
 
   // Your picks against the bot, over all loaded days. Only opinions given before the result count.
   function score() {
-    var g = { all: [0, 0, 0], take: [0, 0, 0], skip: [0, 0, 0] }, tags = {};
+    var g = { all: [0, 0, 0], take: [0, 0, 0], skip: [0, 0, 0], cond: [0, 0, 0] }, tags = {};
     var add = function (a, net) { a[0]++; if (net > 0) a[1]++; a[2] += net; };
     reviews.forEach(function (m) {
       m.trades.forEach(function (t) {
         var f = feedback[t.id];
         if (!f || !f.blind) return;
-        add(g.all, t.net); add(f.take ? g.take : g.skip, t.net);
-        f.tags.forEach(function (x) { var k = (f.take ? "Take: " : "Skip: ") + x; add(tags[k] || (tags[k] = [0, 0, 0]), t.net); });
+        add(g.all, t.net); add(f.take ? g.take : f.conditional ? g.cond : g.skip, t.net);
+        f.tags.forEach(function (x) { var k = (f.take ? "Take: " : f.conditional ? "Only if: " : "Skip: ") + x; add(tags[k] || (tags[k] = [0, 0, 0]), t.net); });
       });
     });
     if (!g.all[0]) return "";
     var row = function (name, a) { return "<tr><td>" + esc(name) + "</td><td>" + a[0] + "</td><td>" + a[1] + "</td><td>" + money(a[2]) + "</td></tr>"; };
     return '<div class="card"><h2>You against the bot</h2><table><tr><th>Trades</th><th>Count</th><th>Won</th><th>Net</th></tr>' +
-      row("All you judged", g.all) + row("You would take", g.take) + row("You would skip", g.skip) +
+      row("All you judged", g.all) + row("You would take", g.take) + row("You would skip", g.skip) + row("Only if...", g.cond) +
       Object.keys(tags).sort().map(function (k) { return row(k, tags[k]); }).join("") +
       '</table><p class="muted">A skip was right when that trade lost. Below about 50 trades this is mostly luck.</p></div>';
+  }
+
+  // The trader's rules, measured over all loaded days. The bot does not use them yet.
+  function rules() {
+    var names = { against15: "Index moved against the trade in the last 15 min", candle: "Last index candle was against the trade", ceiling: "Premium was just under an earlier high" };
+    var g = {}, all = 0, days = 0, w = { n: 0, now: 0, wait: 0 };
+    Object.keys(names).forEach(function (k) { g[k] = [0, 0, 0]; });
+    reviews.forEach(function (m) {
+      if (!m.trades.length || !m.trades[0].flags || !isOpen(m.day)) return;   // days not judged yet stay hidden
+      days++;
+      var used = {};                                  // trades that wait for the same candle count once
+      m.trades.forEach(function (t) {
+        all++;
+        t.flags.forEach(function (k) { if (g[k]) { g[k][0]++; if (t.net > 0) g[k][1]++; g[k][2] += t.net; } });
+        if (t.now != null && t.wait != null && !used[t.wait_at]) { used[t.wait_at] = true; w.n++; w.now += t.now; w.wait += t.wait; }
+      });
+    });
+    if (!days) return "";
+    return '<div class="card"><h2>Your rules, if they had been on</h2><table><tr><th>Rule</th><th>Blocked</th><th>Won</th><th>Net</th></tr>' +
+      Object.keys(names).map(function (k) { return "<tr><td>" + names[k] + "</td><td>" + g[k][0] + "</td><td>" + g[k][1] + "</td><td>" + money(g[k][2]) + "</td></tr>"; }).join("") + "</table>" +
+      '<p class="muted">' + all + " trades, " + days + " day(s). A rule helps when the trades it blocks have a clearly negative net. The bot does not use these rules yet.</p>" +
+      (w.n ? "<p>Waiting for one index candle in the trade's direction (" + w.n + " separate moments, target 5% / stop 3%): buying at once " + money(w.now) + ", after the wait " + money(w.wait) + ".</p>" : "") + "</div>";
   }
 
   function show() {
@@ -173,7 +197,7 @@
     }
     var html = '<div class="card"><h2>Day result: ' + money(m.net) + '</h2><span class="muted">' + m.trades.length + " trade(s)</span></div>";
     if (m.ai) html += '<div class="card"><h2>AI opinion (Gemini)</h2><div class="ai">' + esc(m.ai.replace(/\*\*/g, "")) + "</div></div>";
-    html += score();
+    html += score() + rules();
     var sums = {};
     m.trades.forEach(function (t) {
       Object.keys(t.whatif).forEach(function (k) {
@@ -194,7 +218,7 @@
     }
     m.trades.forEach(function (t) {
       var f = feedback[t.id];
-      html += '<div class="card"><h2>' + esc(t.name) + " &middot; " + money(t.net) + "</h2>" + (f ? "<p>You: <strong>" + (f.take ? "take" : "skip") + "</strong> " + esc(f.tags.concat(f.note || []).join(", ")) + "</p>" : "") + (ready ? both(m.day, t, false, false) : "") + "<ul>" + items(t.good, "r") + items(t.bad, "w") + "</ul></div>";
+      html += '<div class="card"><h2>' + esc(t.name) + " &middot; " + money(t.net) + "</h2>" + (f ? "<p>You: <strong>" + (f.take ? "take" : f.conditional ? "only if" : "skip") + "</strong> " + esc(f.tags.concat(f.note || []).join(", ")) + "</p>" : "") + (ready ? both(m.day, t, false, false) : "") + "<ul>" + items(t.good, "r") + items(t.bad, "w") + "</ul></div>";
     });
     view.innerHTML = html;
   }

@@ -173,6 +173,58 @@ def ask_gemini(report: str) -> str:
     return f"Not available: {error}"
 
 
+RULES = {"against15": "Index moved against the trade in the last 15 min",
+         "candle": "Last index candle was against the trade",
+         "ceiling": "Premium was just under an earlier high"}
+AGAINST_PCT = 0.08                 # index move over 15 minutes that counts as "against" (about 65 SENSEX points)
+CEILING_PCT = 2.0                  # premium turned down from a high at most this far above the entry
+WAIT_MIN = 10                      # "wait" test: how long to wait for an index candle in the trade's direction
+TEST_TP, TEST_SL = 5.0, 3.0        # wide enough for 1-minute candles
+
+
+def rule_check(t: dict, idx: pd.DataFrame | None, bars: pd.DataFrame | None) -> dict:
+    """Which of the trader's rules would have blocked this trade, and what waiting one index candle would have done.
+    Only candles finished before the entry are used for the rules. Nothing here changes the bot."""
+    out = {"flags": [], "now": None, "wait": None, "wait_at": None}
+    if idx is None or bars is None or idx.empty or bars.empty:
+        return out
+    minute, entry, qty = ist(t["entry_ts"]).floor("min"), float(t["entry_premium"]), int(t["qty"])
+    d = 1 if t["side"] == "CE" else -1
+    ib, ob = idx[idx.index < minute], bars[bars.index < minute].tail(45)
+    if len(ib) >= 15:
+        if (float(ib["close"].iloc[-1]) / float(ib["open"].iloc[-15]) - 1) * 100 * d <= -AGAINST_PCT:
+            out["flags"].append("against15")
+        if (float(ib["close"].iloc[-1]) - float(ib["open"].iloc[-1])) * d <= 0:
+            out["flags"].append("candle")
+    high = [float(x) for x in ob["high"]]
+    if any(high[i] == max(high[i - 3:i + 4]) and entry <= high[i] <= entry * (1 + CEILING_PCT / 100)
+           for i in range(3, len(high) - 3)):
+        out["flags"].append("ceiling")
+    live = bars[bars.index.time <= SQUAREOFF]
+    if not live[live.index > minute].empty:
+        out["now"] = round(simulate(live[live.index > minute], entry, qty, TEST_TP, TEST_SL)[1], 2)
+    look = idx[(idx.index >= minute) & (idx.index < minute + timedelta(minutes=WAIT_MIN))]
+    go = look[(look["close"] - look["open"]) * d > 0]
+    if len(go):
+        rest = live[live.index > go.index[0]]               # buy at the open of the next minute
+        if not rest.empty:
+            out["wait_at"] = f"{go.index[0]:%H:%M}"
+            out["wait"] = round(simulate(rest, float(rest["open"].iloc[0]), qty, TEST_TP, TEST_SL)[1], 2)
+    return out
+
+
+def rules_text(trades: list[dict], checks: list[dict]) -> str:
+    out = ["", "## The trader's rules, if they had been on", "", "| Rule | Blocked | Of these won | Their net |", "|---|---|---|---|"]
+    for k, name in RULES.items():
+        nets = [float(t["net_pnl"]) for t, c in zip(trades, checks) if k in c["flags"]]
+        out.append(f"| {name} | {len(nets)} | {sum(n > 0 for n in nets)} | {sum(nets):+,.0f} |")
+    both = list({c["wait_at"]: c for c in reversed(checks) if c["now"] is not None and c["wait"] is not None}.values())
+    if both:
+        out += ["", f"Waiting for one index candle in the trade's direction ({len(both)} separate moments, {TEST_TP:g}/{TEST_SL:g} exits): "
+                f"entry at once {sum(c['now'] for c in both):+,.0f}, after the wait {sum(c['wait'] for c in both):+,.0f}."]
+    return "\n".join(out)
+
+
 def compact(bars) -> list:
     """1-minute candles as [minute of the day, open, high, low, close]."""
     if bars is None or bars.empty:
@@ -187,21 +239,22 @@ def opt_name(t: dict) -> str:
 
 def past_opinions(rows: list[dict]) -> str:
     """The trader's own blind opinions with the results, for the AI."""
-    out = [f"{r['trade_date']} {r['trades']['side']}: {'would take' if r['take'] else 'would skip'} "
+    out = [f"{r['trade_date']} {r['trades']['side']}: {'would take' if r['take'] else 'only with a condition' if r.get('conditional') else 'would skip'} "
            f"({', '.join(r['tags']) or 'no reason'}{'; ' + r['note'] if r['note'] else ''}) -> net {float(r['trades']['net_pnl']):+.0f}"
            for r in rows if r.get("trades")]
     return ("\n\nTHE TRADER'S OWN OPINIONS on earlier trades, given before seeing the result. Say which of his reasons "
             "are proving right:\n" + "\n".join(out)) if out else ""
 
 
-def save_review(store: Store, day_s: str, trades: list[dict], results: list[dict], ai: str, tests: list[dict], charts: dict):
+def save_review(store: Store, day_s: str, trades: list[dict], results: list[dict], ai: str, tests: list[dict], charts: dict,
+                checks: list[dict]):
     """Two rows per day in 'events': the review, and its charts (separate, because they are big)."""
     meta = {"type": "review", "day": day_s, "ai": ai, "net": sum(r["net"] for r in results), "tests": tests,
             "trades": [{"id": t["id"], "opt": opt_name(t), "symbol": t["symbol"], "side": t["side"],
                         "entry_ts": t["entry_ts"], "exit_ts": t["exit_ts"], "entry": float(t["entry_premium"]),
                         "exit": float(t["exit_premium"]), "name": r["name"], "net": r["net"], "good": r["good"], "bad": r["bad"],
-                        "whatif": {str(k): [h, round(n, 2)] for k, (h, n) in r["whatif"].items()}}
-                       for t, r in zip(trades, results)]}
+                        "whatif": {str(k): [h, round(n, 2)] for k, (h, n) in r["whatif"].items()}, **c}
+                       for t, r, c in zip(trades, results, checks)]}
     ok = True
     for body, message in (({"type": "review_charts", "day": day_s, **charts}, f"Review charts for {day_s} saved"),
                           (meta, f"Trade review for {day_s} saved")):      # last: the page waits for this one
@@ -268,14 +321,17 @@ def main():
     tests = group_tests(get("events", {"meta->>type": "eq.exit_test", "select": "meta", "order": "ts.asc",
                                        "and": f"(ts.gte.{day_s}T00:00:00+05:30,ts.lte.{day_s}T23:59:59+05:30)"}))
     text = build_report(day, results, summary, tests)
-    charts = {"index": {s: compact(minutes(ins["spot"][s])) for s in sorted({t["symbol"] for t in trades})},
+    spots = {s: minutes(ins["spot"][s]) for s in sorted({t["symbol"] for t in trades})}
+    checks = [rule_check(t, spots[t["symbol"]], b) for t, b in zip(trades, used)]
+    text += "\n" + rules_text(trades, checks)
+    charts = {"index": {s: compact(b) for s, b in spots.items()},
               "opts": {opt_name(t): compact(b) for t, b in zip(trades, used)}}
-    opinions = store._req("GET", "trade_feedback", {"select": "trade_date,take,tags,note,trades(side,net_pnl)",
+    opinions = store._req("GET", "trade_feedback", {"select": "trade_date,take,conditional,tags,note,trades(side,net_pnl)",
                                                     "blind": "eq.true", "order": "trade_date.desc", "limit": "100"}) or []
     ai = ask_gemini(text + "\n\n" + chart_text(trades, used, candles) + past_opinions(opinions))
     if ai:
         text += "\n\n## AI opinion (Gemini)\n\n" + ai
-    save_review(store, day_s, trades, results, ai, tests, charts)
+    save_review(store, day_s, trades, results, ai, tests, charts, checks)
     print(text)
     with open(f"review_{day_s}.md", "w", encoding="utf-8") as f:
         f.write(text + "\n")

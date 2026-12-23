@@ -191,3 +191,5 @@ drop policy if exists "signed-in read" on trade_feedback;
 drop policy if exists "signed-in insert" on trade_feedback;
 create policy "signed-in read" on trade_feedback for select to authenticated using (true);
 create policy "signed-in insert" on trade_feedback for insert to authenticated with check (true);
+
+alter table trade_feedback add column if not exists conditional boolean not null default false;
