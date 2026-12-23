@@ -6,17 +6,20 @@ Live PAPER trading (forward test) of the options strategy on Upstox market data.
 
 Strategy rules (all in this one file):
   * runs only during market hours, squares off at 15:15, stops for the day at +10% / -8%
-  * Mon/Tue trade NIFTY, Wed/Thu trade SENSEX, no trades on Friday 
+  * Mon/Tue trade NIFTY, Wed/Thu trade SENSEX, no trades on Friday
   * at 10:15 the day's trend is decided ONCE and locked: UP -> only CE, DOWN -> only PE, unclear -> no trade
   * entry is read on the OPTION PREMIUM (LTP every 2 seconds): the premium must first FALL, then go flat
     (consolidate), and the buy happens at the cheap end of that flat box. No 1-minute candle confirmation.
   * India VIX band + 5-minute bar range must be neither too low nor too high
   * instruments: Nifty (NSE) and, optionally, Sensex (BSE) weekly options
   * option premium >= 50, not too far OTM, real option volume + bid/ask spread filters
+  * after a setup, buy only once the premium ticks above its price at setup time (websocket LTP)
   * +2% take profit / -2.75% stop loss on the option premium
   * all P&L is net of brokerage, STT, exchange fees, GST, stamp duty
 
 Fills are simulated on the real order book: BUY at best ask, SELL at best bid.
+
+Requires: pip install upstox-python-sdk (live price websocket)
 
 Environment variables
 ---------------------
@@ -47,6 +50,7 @@ import gzip
 import json
 import os
 import sys
+import threading
 import time
 import traceback
 from dataclasses import asdict, dataclass, fields, replace
@@ -56,6 +60,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 import requests
+import upstox_client
 
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -85,6 +90,8 @@ class LiveOpts:
     poll_sec: float = 2.0           # how often LTP is read (entry and exit)
     bar_grace_sec: int = 8          # wait after the 5-min boundary so the candle is published
     max_runtime_min: int = 345      # GitHub jobs are killed at 6h; stop cleanly before that
+    uptick_step: float = 0.10       # buy once LTP is this much above the price at setup time
+    uptick_timeout_sec: int = 30    # no uptick within this time: the setup is skipped
 
 
 # --------------------------------------------------------------------------- strategy rules
@@ -1216,6 +1223,38 @@ class LiveEngine:
                     self.used_zone[sym] = box["level"]
                 return
 
+    def wait_for_uptick(self, sym: str, key: str) -> bool:
+        """True as soon as LTP trades at least uptick_step above the price at setup time."""
+        conf = upstox_client.Configuration()
+        conf.access_token = os.environ["UPSTOX_ACCESS_TOKEN"]
+        ws = upstox_client.MarketDataStreamerV3(upstox_client.ApiClient(conf), [key], "ltpc")
+        up, ref, errors = threading.Event(), [], []
+
+        def on_message(msg):
+            ltp = (((msg.get("feeds") or {}).get(key) or {}).get("ltpc") or {}).get("ltp")
+            if not ltp:
+                return
+            if not ref:
+                ref.append(ltp)                      # price when the setup was found
+            elif ltp >= ref[0] + self.o.uptick_step - 1e-9:
+                up.set()
+
+        ws.on("message", on_message)
+        ws.on("error", lambda e: errors.append(str(e)[:150]))
+        ws.connect()
+        try:
+            moved = up.wait(self.o.uptick_timeout_sec)
+        finally:
+            ws.disconnect()
+        if moved:
+            self.log(f"{sym}: premium moved up from {ref[0]:.2f}, buying", kind="scan")
+        elif not ref:
+            self.log(f"{sym}: no live price from the websocket, setup skipped. "
+                     f"{errors[-1] if errors else ''}", kind="error")
+        else:
+            self.log(f"{sym}: premium did not move above {ref[0]:.2f}, setup skipped", kind="scan")
+        return moved
+
     def try_enter(self, now: datetime, sym: str, side: str, vix: float, leg: float, contract: dict | None = None):
         cfg = self.cfg
         phase = "after_limit" if self.limit_hit else "official"
@@ -1234,6 +1273,13 @@ class LiveEngine:
                      f"volume>={self.o.min_opt_volume}", now)
             return
         c, ask = pick
+        if not self.wait_for_uptick(sym, c["key"]):
+            return
+        pick = self.pick_contract(sym, side, [c])           # fresh ask after the uptick
+        if pick is None:
+            return
+        c, ask = pick
+        now = now_ist()
         entry_fill = tick(ask)
         base = self.day_start if phase == "after_limit" else self.equity
         nlots = int(base * cfg.alloc_pct / 100 // (entry_fill * c["lot"]))
