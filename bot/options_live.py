@@ -142,7 +142,7 @@ class Config:
     vix_max: float = 22.0
     iv_mult: float = 1.0                # index IV ~ India VIX
     risk_free: float = 0.065
-    min_dte: int = 1                    # on expiry day (0 days left) use next week's expiry
+    min_dte: int = 0                    # 0 = trade the current week's expiry, including on expiry day
 
     # intraday volatility filter: average 5-minute bar range (high-low as % of close)
     bar_range_min_pct: float = 0.03     # below this the market is too quiet
