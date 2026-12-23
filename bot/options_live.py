@@ -6,7 +6,7 @@ Live PAPER trading (forward test) of the options strategy on Upstox market data.
 
 Strategy rules (all in this one file):
   * runs only during market hours, squares off at 15:15, stops for the day at +10% / -8%
-  * Mon/Tue trade NIFTY, Thu/Fri trade SENSEX, no trades on Wednesday
+  * Mon/Tue trade NIFTY, Wed/Thu trade SENSEX, no trades on Friday 
   * at 10:15 the day's trend is decided ONCE and locked: UP -> only CE, DOWN -> only PE, unclear -> no trade
   * entry is read on the OPTION PREMIUM (LTP every 2 seconds): the premium must first FALL, then go flat
     (consolidate), and the buy happens at the cheap end of that flat box. No 1-minute candle confirmation.
@@ -74,7 +74,7 @@ LIVE_INDEX = {
                "fallback": "BSE_INDEX|SENSEX"},
 }
 # weekday (Mon=0) -> what to trade that day
-DAY_SYMBOLS = {0: ["NIFTY"], 1: ["NIFTY"], 3: ["SENSEX"], 4: ["SENSEX"]}
+DAY_SYMBOLS = {0: ["NIFTY"], 1: ["NIFTY"], 2: ["SENSEX"], 3: ["SENSEX"]}
 BAR = timedelta(minutes=5)
 
 
@@ -1450,7 +1450,7 @@ def main():
     symbols = a.symbols or DAY_SYMBOLS.get(now_ist().weekday())
     if not symbols:
         if not a.check:
-            print("No trading scheduled today (only Mon, Tue, Thu, Fri). Exiting.")
+            print("No trading scheduled today (only Mon, Tue, Wed, Thu). Exiting.")
             return
         symbols = list(LIVE_INDEX)
 

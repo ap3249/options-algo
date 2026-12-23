@@ -559,7 +559,7 @@
       var st = res[0], trades = res[1] || [], D = res[2], capital = res[3];
       var html = '<div class="stack">';
       if (!st || st.trade_date !== today) {
-        html += '<div class="banner">No run has reported yet today. The run starts around 10:00 IST on Monday, Tuesday, Thursday and Friday (Nifty Mon and Tue, Sensex Thu and Fri). ' + (st ? "Last run: " + esc(shortDate(st.trade_date)) + "." : "") + "</div>";
+        html += '<div class="banner">No run has reported yet today. The run starts around 10:00 IST on Monday to Thursday (Nifty Mon and Tue, Sensex Wed and Thu). ' + (st ? "Last run: " + esc(shortDate(st.trade_date)) + "." : "") + "</div>";
       }
       html += noMetaBanner(D);
       var live = st && st.trade_date === today;
@@ -743,11 +743,11 @@
       var d = (row && row.data) || {};
       var html = '<form id="sform" class="card"><div class="check"><input type="checkbox" id="s_enabled" ' + (d.enabled === false ? "" : "checked") + '><label for="s_enabled" style="margin:0">Trading enabled<span class="help">Turn off to skip the next runs (they exit straight away).</span></label></div>' +
         '<div class="check"><input type="checkbox" id="s_cont" ' + (d.continue_after_limit === false ? "" : "checked") + '><label for="s_cont" style="margin:0">Keep paper trading after the daily limit<span class="help">The trades are saved and marked "after limit". Official P&amp;L stays frozen.</span></label></div>' +
-        '<p class="note">Nifty is traded on Monday and Tuesday, Sensex on Thursday and Friday, nothing on Wednesday.</p>' +
+        '<p class="note">Nifty is traded on Monday and Tuesday, Sensex on Wednesday and Thursday, nothing on Friday.</p>' +
         '<div class="fields">' + FIELDS.map(function (f) { return '<div class="field"><label for="s_' + f[0] + '">' + esc(f[1]) + "</label>" + fieldInput(f, d[f[0]]) + '<div class="help">' + esc(f[3]) + "</div></div>"; }).join("") + "</div>" +
         '<div class="actions"><button class="btn" id="saveBtn" type="submit">Save settings</button><span id="saveMsg" role="status"></span></div>' +
         '<p class="note" style="margin-top:14px">Changes apply from the next run. A run that is already going keeps the numbers it started with.</p></form>' +
-        '<div class="card" style="margin-top:20px"><h2 class="sec">Run now</h2><p>The run starts by itself around 10:00 IST: Nifty on Monday and Tuesday, Sensex on Thursday and Friday. To start one by hand, open the workflow and press "Run workflow".</p><div class="actions"><a class="btn ghost" target="_blank" rel="noopener" href="https://github.com/' + esc(CFG.GITHUB_REPO) + '/actions/workflows/paper-trade.yml">Open the workflow</a><a class="btn ghost" target="_blank" rel="noopener" href="https://github.com/' + esc(CFG.GITHUB_REPO) + '/actions">All runs and logs</a></div></div>';
+        '<div class="card" style="margin-top:20px"><h2 class="sec">Run now</h2><p>The run starts by itself around 10:00 IST: Nifty on Monday and Tuesday, Sensex on Wednesday and Thursday. To start one by hand, open the workflow and press "Run workflow".</p><div class="actions"><a class="btn ghost" target="_blank" rel="noopener" href="https://github.com/' + esc(CFG.GITHUB_REPO) + '/actions/workflows/paper-trade.yml">Open the workflow</a><a class="btn ghost" target="_blank" rel="noopener" href="https://github.com/' + esc(CFG.GITHUB_REPO) + '/actions">All runs and logs</a></div></div>';
       viewEl.innerHTML = html;
       $("#sform").addEventListener("submit", function (e) {
         e.preventDefault();
