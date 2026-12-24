@@ -1,0 +1,432 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>My trades</title>
+<style>
+  :root{--bg:#F5F4EE;--surface:#fff;--ink:#17221F;--muted:#65726D;--rule:#DCDFD6;--accent:#0F4C3F;--accent-ink:#fff;--gain:#1B7A4A;--loss:#B2362D;--warn:#9A6A00;--warn-bg:#F8EDCF}
+  @media (prefers-color-scheme:dark){:root{--bg:#0F1513;--surface:#161E1B;--ink:#E4EBE7;--muted:#93A19B;--rule:#27322E;--accent:#4DB596;--accent-ink:#0B1210;--gain:#52C288;--loss:#F0796F;--warn:#E0B04A;--warn-bg:#3A3016}}
+  *{box-sizing:border-box}[hidden]{display:none!important}
+  body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+  main{max-width:1180px;margin:0 auto;padding:16px}
+  h1{font-size:20px;margin:0}h2{font-size:15px;margin:0 0 8px}p{margin:6px 0}
+  .card{background:var(--surface);border:1px solid var(--rule);border-radius:10px;padding:14px;margin-top:12px}
+  .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.push{margin-left:auto}
+  .muted,a{color:var(--muted)}.gain{color:var(--gain)}.loss{color:var(--loss)}.big{font-size:20px;font-weight:600}
+  .grid{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:12px}.grid>*{min-width:0}
+  @media(max-width:860px){.grid{grid-template-columns:minmax(0,1fr)}}
+  .chart{height:270px}
+  label{display:block;font-size:13px;color:var(--muted)}
+  input,select,textarea,button{font:inherit;color:var(--ink);background:var(--surface);border:1px solid var(--rule);border-radius:8px;padding:9px;min-height:44px}
+  input,select,textarea{width:100%;display:block}textarea{min-height:64px;resize:vertical}
+  .two{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px}
+  button{cursor:pointer}button:disabled{opacity:.5;cursor:default}
+  button.go{background:var(--accent);color:var(--accent-ink);border:0;font-weight:600}
+  .seg{display:inline-flex}.seg button{border-radius:0;margin-left:-1px}.seg button:first-child{border-radius:8px 0 0 8px}.seg button:last-child{border-radius:0 8px 8px 0}
+  .seg button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+  .ask{border-color:var(--warn);background:var(--warn-bg)}
+  .scroll{overflow-x:auto}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:7px 8px;border-bottom:1px solid var(--rule);vertical-align:top}
+  th{color:var(--muted);font-size:13px;font-weight:500}.num{text-align:right;white-space:nowrap}.why{min-width:220px}
+  .login{max-width:380px}.login>*{margin-top:10px}
+</style>
+</head>
+<body>
+<main>
+  <div class="row"><h1>My trades</h1><span class="muted">Paper only. No real orders.</span><span class="push muted" id="clock"></span><a href="index.html">Dashboard</a></div>
+  <form id="login" class="card login" hidden>
+    <input id="email" type="email" placeholder="Email" aria-label="Email" autocomplete="username" required>
+    <input id="password" type="password" placeholder="Password" aria-label="Password" autocomplete="current-password" required>
+    <button class="go" type="submit">Sign in</button>
+    <p class="loss" id="err" role="alert"></p>
+  </form>
+  <div id="app" hidden>
+    <div class="card row">
+      <span class="seg" id="symbols"><button type="button" data-v="NIFTY">Nifty</button><button type="button" data-v="SENSEX">Sensex</button></span>
+      <span class="big" id="spot">-</span><span class="muted">VIX <span id="vix">-</span></span>
+      <span class="push muted" id="feed" role="status"></span>
+    </div>
+    <p class="loss" id="problem" role="alert"></p>
+    <div id="active"></div>
+    <div class="grid">
+      <div>
+        <div class="card"><div class="row"><h2 id="optTitle">Option premium</h2><span class="push seg" id="frames"><button type="button" data-v="1">1 min</button><button type="button" data-v="5">5 min</button></span></div><div class="chart" id="optChart"></div></div>
+        <div class="card"><h2 id="idxTitle">Index</h2><div class="chart" id="idxChart"></div></div>
+      </div>
+      <form class="card" id="ticket">
+        <h2>New trade</h2>
+        <div class="two"><label>Side<select id="side"><option>CE</option><option>PE</option></select></label><label>Strike<select id="strike"></select></label></div>
+        <p class="muted">Expiry <span id="expiry">-</span></p>
+        <p>LTP <b id="ltp">-</b> &nbsp; Bid <b id="bid">-</b> &nbsp; Ask <b id="ask">-</b></p>
+        <div class="two"><label>Order<select id="type"><option value="limit">Limit</option><option value="market">Market</option></select></label><label>Lots<input id="lots" type="number" min="1" step="1" value="1"></label></div>
+        <label id="limitBox" style="margin-top:10px">Limit price<input id="limit" type="number" step="0.05" min="0"></label>
+        <div class="two"><label>Stop loss<input id="sl" type="number" step="0.05" min="0"></label><label>Target<input id="tp" type="number" step="0.05" min="0"></label></div>
+        <p class="muted" id="risk"></p>
+        <label style="margin-top:10px">Why this trade?<textarea id="reason" maxlength="1000" placeholder="What do you see on the premium and on the index?"></textarea></label>
+        <p class="loss" id="ticketErr" role="alert"></p>
+        <div class="two"><button class="go" id="buy" type="submit">Buy</button><button id="skip" type="button">Skip this setup</button></div>
+        <p class="muted">Skip saves a setup you saw but did not take, with your reason.</p>
+      </form>
+    </div>
+    <div class="card"><h2>Results</h2><p id="score"></p><div class="scroll" id="history"></div></div>
+  </div>
+</main>
+<script src="config.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.3/dist/lightweight-charts.standalone.production.js"></script>
+<script src="desk-core.js"></script>
+<script>
+(function () {
+  var $ = function (s) { return document.querySelector(s); }, CFG = window.APP_CONFIG, D = window.Desk;
+  var INDEX = { NIFTY: "NSE_INDEX|Nifty 50", SENSEX: "BSE_INDEX|SENSEX" }, VIX = "NSE_INDEX|India VIX";
+  var OPEN = 9 * 60 + 15, CLOSE = 15 * 60 + 30;
+  var sb = window.supabase.createClient(CFG.SUPABASE_URL, CFG.SUPABASE_ANON_KEY);
+  var S = { symbol: null, chain: null, opt: null, frame: 1, trades: [], quotes: {}, bars: {}, tradingDay: false };
+
+  function esc(s) { return String(s == null ? "" : s).replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); }
+  function money(n) { return '<span class="' + (n > 0 ? "gain" : n < 0 ? "loss" : "") + '">' + (n > 0 ? "+" : n < 0 ? "-" : "") + "\u20B9" + Math.abs(Math.round(n)).toLocaleString("en-IN") + "</span>"; }
+  function sec() { return Date.now() / 1000; }
+  function today() { return new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" }); }
+  function time(ts) { return ts ? new Date(ts).toLocaleTimeString("en-GB", { timeZone: "Asia/Kolkata" }) : ""; }
+  function inHours(to) { var m = D.istMin(sec()); return S.tradingDay && m >= OPEN && m < to; }
+  function name(t) { return t.symbol + " " + (+t.strike) + " " + t.side; }
+  function live(t) { return t.status === "pending" || t.status === "open"; }
+  function problem(m) { $("#problem").textContent = m || ""; }
+
+  function call(body) {
+    return sb.functions.invoke("market", { body: body }).then(function (r) {
+      if (!r.error) return r.data;
+      var res = r.error.context;
+      return (res && res.json ? res.json().catch(function () { return {}; }) : Promise.resolve({})).then(function (j) { throw new Error(j.error || r.error.message); });
+    });
+  }
+
+  // ---------------------------------------------------------------- live prices: websocket, REST as backup
+  var ws = null, lastMsg = 0, wsStart = 0, sent = {}, polling = false, lastPoll = 0, fresh = {};
+  function wanted() {
+    var k = [INDEX[S.symbol], VIX];
+    if (S.opt) k.push(S.opt.key);
+    S.trades.filter(live).forEach(function (t) { if (t.trade_date === today()) k.push(t.opt_key, INDEX[t.symbol]); });
+    return k.filter(function (x, i) { return x && k.indexOf(x) === i; });
+  }
+  function feedLive() { return !!ws && ws.readyState === 1 && sec() - lastMsg < 5; }
+  function subscribe() {
+    if (!ws || ws.readyState !== 1) return;
+    var add = wanted().filter(function (k) { return !sent[k]; });
+    if (!add.length) return;
+    add.forEach(function (k) { sent[k] = true; });
+    ws.send(new TextEncoder().encode(JSON.stringify({ guid: String(Date.now()), method: "sub", data: { mode: "full", instrumentKeys: add } })));
+  }
+  function connect() {
+    wsStart = sec();
+    if (ws) { ws.onmessage = ws.onclose = null; ws.close(); ws = null; }
+    call({ action: "feed" }).then(function (r) {
+      var w = new WebSocket(r.url);
+      w.binaryType = "arraybuffer"; sent = {}; ws = w;
+      w.onopen = function () { lastMsg = sec(); subscribe(); };
+      w.onmessage = function (e) { lastMsg = sec(); if (typeof e.data !== "string") take(D.decode(e.data)); };
+    }).catch(function () {});                               // REST keeps working; tried again every 15 seconds
+  }
+  function poll() {
+    if (polling) return;
+    polling = true; lastPoll = sec();
+    call({ action: "quotes", keys: wanted() }).then(function (r) { problem(""); take(r.quotes); })
+      .catch(function (e) { problem(e.message); }).then(function () { polling = false; });
+  }
+  function take(quotes) {
+    Object.keys(quotes).forEach(function (k) {
+      S.quotes[k] = quotes[k]; fresh[k] = sec();
+      if (inHours(CLOSE)) grow(k, quotes[k].ltp);
+    });
+    S.trades.filter(live).forEach(function (t) { if (quotes[t.opt_key]) watch(t); });
+    paint();
+  }
+  function isFresh(k) { return !!S.quotes[k] && (feedLive() ? !!sent[k] && fresh[k] >= wsStart : sec() - (fresh[k] || 0) < 6); }
+
+  // ---------------------------------------------------------------- orders
+  function snap(t) {
+    var q = S.quotes[t.opt_key] || {}, i = S.quotes[INDEX[t.symbol]] || {}, v = S.quotes[VIX] || {};
+    return { bid: q.bid, ask: q.ask, ltp: q.ltp, index: i.ltp, vix: v.ltp };
+  }
+  function watch(t) {
+    if (t._busy || t.trade_date !== today() || !inHours(CLOSE)) return;
+    if (sec() - (t._seen || Date.parse(t.checked_at) / 1000) > 60) return catchUp(t);   // nobody watched: read the candles first
+    var p = D.step(t, S.quotes[t.opt_key], sec());
+    t._seen = sec();
+    if (p) return change(t, p, false);
+    if (t._seen - (t._saved || 0) > 20) {
+      t._saved = t._seen;
+      sb.from("my_trades").update({ checked_at: new Date().toISOString() }).eq("id", t.id).in("status", ["pending", "open"]).then(function () {});
+    }
+  }
+  function change(t, p, candles) {
+    t._busy = true;
+    var row = Object.assign({ checked_at: new Date().toISOString() }, p);
+    if (candles) row.from_candles = true;
+    else { if (p.status === "open") row.entry_snap = snap(t); if (p.status === "closed") row.exit_snap = snap(t); }
+    // Only if nobody (another open tab) changed it before us
+    return sb.from("my_trades").update(row).eq("id", t.id).eq("status", t.status).select().then(function (r) {
+      t._busy = false;
+      if (r.error) { problem("Could not save: " + r.error.message); return; }
+      if (!r.data.length) return load();
+      Object.assign(t, r.data[0]); t._seen = sec();
+      draw(); lines(); keepCandles();
+    });
+  }
+  function catchUp(t) {
+    if (t._busy || sec() - (t._tried || 0) < 15) return Promise.resolve();
+    t._busy = true; t._tried = sec();
+    var until = sec(), from = Math.ceil((t._seen || Date.parse(t.checked_at) / 1000) / 60) * 60;
+    return call({ action: "candles", key: t.opt_key, date: t.trade_date }).then(function (r) {
+      t._busy = false;
+      if (!r.bars.length) { t._nodata = t.trade_date !== today(); draw(); return; }
+      var p = D.replay(t, r.bars, from);
+      if (p) return change(t, p, true);
+      t._seen = until;
+    }).catch(function (e) { t._busy = false; t._nodata = t.trade_date !== today(); problem(e.message); draw(); });
+  }
+
+  function form() {
+    var q = S.opt && S.quotes[S.opt.key], type = $("#type").value;
+    return { type: type, price: type === "market" ? (q ? q.ask : 0) : D.tick(+$("#limit").value), sl: D.tick(+$("#sl").value), tp: D.tick(+$("#tp").value), lots: +$("#lots").value, reason: $("#reason").value.trim() };
+  }
+  function base(o) {
+    return { trade_date: today(), symbol: S.symbol, side: S.opt.side, strike: S.opt.strike, expiry: S.chain.expiry, opt_key: S.opt.key, lots: o.lots, qty: o.lots * S.opt.lot,
+      order_type: o.type, limit_price: o.price || null, sl: o.sl || null, tp: o.tp || null, entry_reason: o.reason };
+  }
+  function insert(row) {
+    $("#buy").disabled = $("#skip").disabled = true;
+    return sb.from("my_trades").insert(row).select().then(function (r) {
+      $("#buy").disabled = $("#skip").disabled = false;
+      if (r.error) { $("#ticketErr").textContent = "Could not save: " + r.error.message; return; }
+      S.trades.unshift(r.data[0]); r.data[0]._seen = sec();
+      ["#limit", "#sl", "#tp", "#reason"].forEach(function (s) { $(s).value = ""; });
+      $("#ticketErr").textContent = ""; subscribe(); draw(); lines(); keepCandles(); paint();
+    });
+  }
+  function ready() {
+    if (!S.opt) return "Choose a strike.";
+    if (!inHours(D.EOD)) return "Trades can be placed from 09:15 to 15:20 on market days.";
+    return isFresh(S.opt.key) ? "" : "Waiting for a live price.";
+  }
+  $("#ticket").addEventListener("submit", function (e) {
+    e.preventDefault();
+    var o = form(), bad = ready() || D.check(o);
+    $("#ticketErr").textContent = bad;
+    if (bad) return;
+    var row = base(o), q = S.quotes[S.opt.key];
+    if (o.type === "limit" && q.ask > 0 && o.sl >= Math.min(q.ask, o.price)) { $("#ticketErr").textContent = "The price is already at your stop loss."; return; }
+    row.status = "pending";
+    if (q.ask > 0 && q.ask <= o.price) { Object.assign(row, D.opened(q.ask, sec())); row.entry_snap = snap(row); }
+    insert(row);
+  });
+  $("#skip").addEventListener("click", function () {
+    var o = form(), bad = ready() || (o.reason ? "" : "Write why you skip it.");
+    $("#ticketErr").textContent = bad;
+    if (bad) return;
+    var row = base(o); row.status = "skipped"; row.lots = row.lots >= 1 ? Math.floor(row.lots) : 1; row.qty = row.lots * S.opt.lot;
+    row.limit_price = o.price || S.quotes[S.opt.key].ask; row.entry_ts = new Date().toISOString(); row.entry_snap = snap(row);
+    insert(row);
+  });
+
+  // ---------------------------------------------------------------- active trades and history
+  function card(t) {
+    var id = 'data-id="' + t.id + '"';
+    if (!live(t)) return '<div class="card ask" ' + id + "><h2>" + esc(name(t)) + " closed: " + esc(t.exit_kind) + " at " + (+t.exit_price) + ", " + money(+t.net) + '</h2><label>Why did it go this way? What did you see?<textarea data-f="why" maxlength="1000"></textarea></label><p><button type="button" class="go" data-a="why">Save reason</button></p><p class="loss" data-f="err" role="alert"></p></div>';
+    var h = '<div class="card" ' + id + '><div class="row"><h2>' + esc(name(t)) + "</h2><span>" + (t.status === "open" ? "Bought " + t.qty + " at " + (+t.entry_price) : "Waiting to buy " + t.qty + " at " + (+t.limit_price)) + '</span><span class="push big" data-f="pnl"></span></div><p class="muted">' + esc(t.entry_reason) + "</p>";
+    if (t._nodata) return h + '<p>No price data for this older trade. It cannot be finished.</p><button type="button" data-a="cancel">Remove from open trades</button><p class="loss" data-f="err" role="alert"></p></div>';
+    h += '<div class="row"><label>Stop loss<input type="number" step="0.05" data-f="sl" value="' + (+t.sl) + '"></label><label>Target<input type="number" step="0.05" data-f="tp" value="' + (+t.tp) + '"></label><button type="button" data-a="move">Change</button>';
+    h += t.status === "pending" ? '<button type="button" data-a="cancel">Cancel order</button></div>' :
+      '</div><label style="margin-top:10px">Why sell now?<textarea data-f="why" maxlength="1000"></textarea></label><p><button type="button" class="go" data-a="sell">Sell now</button></p>';
+    return h + '<p class="loss" data-f="err" role="alert"></p></div>';
+  }
+  function draw() {
+    var keep = {}, on = document.activeElement, where = on && on.dataset && on.dataset.f && on.closest("[data-id]") ? [on.closest("[data-id]").dataset.id, on.dataset.f] : null;
+    document.querySelectorAll("#active [data-id]").forEach(function (c) { c.querySelectorAll("input,textarea").forEach(function (i) { if (i.value !== i.defaultValue) keep[c.dataset.id + i.dataset.f] = i.value; }); });
+    var list = S.trades.filter(function (t) { return live(t) || (t.status === "closed" && !t.exit_reason); });
+    $("#active").innerHTML = list.map(card).join("");
+    document.querySelectorAll("#active [data-id]").forEach(function (c) { c.querySelectorAll("input,textarea").forEach(function (i) { var v = keep[c.dataset.id + i.dataset.f]; if (v != null) i.value = v; }); });
+    if (where) { var f = document.querySelector('#active [data-id="' + where[0] + '"] [data-f="' + where[1] + '"]'); if (f) f.focus(); }
+
+    var done = S.trades.filter(function (t) { return t.status === "closed"; }), won = done.filter(function (t) { return +t.net > 0; }).length;
+    var skips = S.trades.filter(function (t) { return t.status === "skipped"; }).length;
+    var net = done.reduce(function (a, t) { return a + +t.net; }, 0);
+    $("#score").innerHTML = done.length + " trades, " + won + " won, net " + money(net) + " after charges. " + skips + ' setups skipped. <span class="muted">Rules can be worked out from about 30 to 50 trades.</span>';
+    var rows = S.trades.filter(function (t) { return t.status === "closed" || t.status === "skipped"; });
+    $("#history").innerHTML = rows.length ? '<table><tr><th>Date</th><th>Option</th><th class="num">Buy</th><th class="num">Sell</th><th>Exit</th><th class="num">Net</th><th>Your reasons</th></tr>' + rows.map(function (t) {
+      var s = t.status === "skipped";
+      return "<tr><td>" + t.trade_date + "<br>" + '<span class="muted">' + time(t.entry_ts) + "</span></td><td>" + esc(name(t)) + "<br><span class=\"muted\">" + t.qty + ' qty</span></td><td class="num">' + (s ? +t.limit_price : +t.entry_price) + '</td><td class="num">' + (s ? "" : +t.exit_price) + "</td><td>" + (s ? "Skipped" : t.exit_kind) + (t.from_candles ? '<br><span class="muted">from candles</span>' : "") + '</td><td class="num">' + (s ? "" : money(+t.net)) + '</td><td class="why">' + esc(t.entry_reason) + (t.exit_reason ? "<br><b>Exit:</b> " + esc(t.exit_reason) : "") + "</td></tr>";
+    }).join("") + "</table>" : '<p class="muted">No trades yet. Your finished trades and skipped setups appear here.</p>';
+    paint();
+  }
+  $("#active").addEventListener("click", function (e) {
+    var a = e.target.dataset.a; if (!a) return;
+    var c = e.target.closest("[data-id]"), t = S.trades.filter(function (x) { return String(x.id) === c.dataset.id; })[0];
+    var get = function (f) { return c.querySelector('[data-f="' + f + '"]'); }, fail = function (m) { get("err").textContent = m; };
+    if (t._busy) return fail("One moment, still saving.");
+    if (a === "why") {
+      var w = get("why").value.trim(); if (!w) return fail("Write your reason first.");
+      return sb.from("my_trades").update({ exit_reason: w }).eq("id", t.id).then(function (r) { if (r.error) return fail(r.error.message); t.exit_reason = w; draw(); });
+    }
+    if (a === "cancel") return change(t, { status: "cancelled" }, false);
+    if (!isFresh(t.opt_key) || !inHours(CLOSE)) return fail("Waiting for a live price.");
+    var q = S.quotes[t.opt_key];
+    if (a === "sell") {
+      var y = get("why").value.trim(); if (!y) return fail("Write your reason first.");
+      if (!(q.bid > 0)) return fail("There is no buyer right now.");
+      return change(t, Object.assign(D.closed(t, q.bid, "MANUAL", sec()), { exit_reason: y }), false);
+    }
+    var sl = D.tick(+get("sl").value), tp = D.tick(+get("tp").value), p = t.status === "open" ? q.bid : +t.limit_price;
+    if (!(sl > 0 && sl < p)) return fail("The stop loss must be below " + p + ".");
+    if (!(tp > p)) return fail("The target must be above " + p + ".");
+    change(t, { sl: sl, tp: tp, changes: (t.changes || []).concat([{ at: new Date().toISOString(), sl: [+t.sl, sl], tp: [+t.tp, tp], bid: q.bid }]) }, false);
+  });
+
+  // ---------------------------------------------------------------- numbers that move
+  function paint() {
+    var i = S.quotes[INDEX[S.symbol]], v = S.quotes[VIX], q = S.opt && S.quotes[S.opt.key];
+    $("#spot").textContent = i ? i.ltp.toFixed(2) : "-"; $("#vix").textContent = v ? v.ltp.toFixed(2) : "-";
+    ["ltp", "bid", "ask"].forEach(function (k) { $("#" + k).textContent = q && q[k] ? q[k].toFixed(2) : "-"; });
+    S.trades.filter(live).forEach(function (t) {
+      var el = document.querySelector('#active [data-id="' + t.id + '"] [data-f="pnl"]'), p = S.quotes[t.opt_key];
+      if (!el || !p) return;
+      el.innerHTML = t.status === "open" && p.bid > 0 ? money(D.result(t, +t.entry_price, p.bid).net) + ' <span class="muted">bid ' + p.bid.toFixed(2) + "</span>" : '<span class="muted">ask ' + (p.ask || 0).toFixed(2) + "</span>";
+    });
+    var o = form(), t = S.opt && { qty: o.lots * S.opt.lot };
+    $("#risk").innerHTML = t && t.qty > 0 && o.price > 0 ? "Cost \u20B9" + Math.round(o.price * t.qty).toLocaleString("en-IN") + (o.sl > 0 && o.sl < o.price ? ". Stop: " + money(D.result(t, o.price, o.sl).net) : "") + (o.tp > o.price ? ". Target: " + money(D.result(t, o.price, o.tp).net) : "") : "";
+  }
+  $("#ticket").addEventListener("input", function () { $("#limitBox").hidden = $("#type").value === "market"; paint(); lines(); });
+
+  // ---------------------------------------------------------------- charts
+  var css = getComputedStyle(document.documentElement), col = function (n) { return css.getPropertyValue(n).trim(); };
+  var charts = {}, marks = [];
+  function make(id) {
+    var c = LightweightCharts.createChart($(id), { autoSize: true, layout: { background: { color: "transparent" }, textColor: col("--muted") }, grid: { vertLines: { visible: false }, horzLines: { color: col("--rule") } },
+      rightPriceScale: { borderColor: col("--rule") }, timeScale: { borderColor: col("--rule"), timeVisible: true, secondsVisible: false }, crosshair: { mode: 0 } });
+    return { c: c, s: c.addCandlestickSeries({ upColor: col("--gain"), downColor: col("--loss"), wickUpColor: col("--gain"), wickDownColor: col("--loss"), borderVisible: false }) };
+  }
+  function framed(bars) {                                    // the chart shows UTC, so times are moved to IST
+    var out = [], w = S.frame * 60;
+    bars.forEach(function (b) {
+      var t = Math.floor(b[0] / w) * w + 19800, l = out[out.length - 1];
+      if (l && l.time === t) { l.high = Math.max(l.high, b[2]); l.low = Math.min(l.low, b[3]); l.close = b[4]; }
+      else out.push({ time: t, open: b[1], high: b[2], low: b[3], close: b[4] });
+    });
+    return out;
+  }
+  function show(which, key, fit) { charts[which].s.setData(framed(S.bars[key] || [])); if (fit) charts[which].c.timeScale().fitContent(); }
+  function grow(k, p) {
+    var b = S.bars[k]; if (!b || !(p > 0)) return;
+    var t = Math.floor(sec() / 60) * 60, l = b[b.length - 1];
+    if (l && l[0] > t) return;
+    if (l && l[0] === t) { l[2] = Math.max(l[2], p); l[3] = Math.min(l[3], p); l[4] = p; } else b.push([t, p, p, p, p]);
+    var which = S.opt && k === S.opt.key ? "opt" : k === INDEX[S.symbol] ? "idx" : null;
+    if (which) charts[which].s.update(framed(b).pop());
+  }
+  function bars(key) {
+    return call({ action: "candles", key: key, date: today() }).then(function (r) {
+      S.bars[key] = r.bars;
+      if (key === INDEX[S.symbol]) S.tradingDay = r.bars.length > 0;
+      return r.bars;
+    });
+  }
+  function reload(fit) {
+    var i = INDEX[S.symbol], o = S.opt && S.opt.key;
+    var a = bars(i).then(function () { if (i === INDEX[S.symbol]) show("idx", i, fit); });
+    var b = o ? bars(o).then(function () { if (S.opt && o === S.opt.key) { show("opt", o, fit); lines(); } }) : null;
+    return Promise.all([a, b]).catch(function (e) { problem(e.message); });
+  }
+  function lines() {
+    marks.forEach(function (m) { charts.opt.s.removePriceLine(m); }); marks = [];
+    if (!S.opt) return;
+    var add = function (p, title, c, dash) { if (p > 0) marks.push(charts.opt.s.createPriceLine({ price: p, color: col(c), lineWidth: 1, lineStyle: dash ? 2 : 0, axisLabelVisible: true, title: title })); };
+    var mine = S.trades.filter(function (t) { return live(t) && t.opt_key === S.opt.key; });
+    mine.forEach(function (t) { add(+(t.entry_price || t.limit_price), t.status === "open" ? "Bought" : "Limit", "--ink"); add(+t.sl, "Stop", "--loss"); add(+t.tp, "Target", "--gain"); });
+    var o = form(); if (o.type === "limit") add(o.price, "New limit", "--ink", true); add(o.sl, "New stop", "--loss", true); add(o.tp, "New target", "--gain", true);
+  }
+
+  // Whole-day candles of today's traded and skipped options, kept for finding the rules later
+  function keepCandles() {
+    var keys = {};
+    S.trades.forEach(function (t) { if (t.trade_date === today() && t.status !== "cancelled") { keys[t.opt_key] = 1; keys[INDEX[t.symbol]] = 1; } });
+    lastKeep = sec();
+    Object.keys(keys).forEach(function (k) {
+      call({ action: "candles", key: k, date: today() }).then(function (r) {
+        if (r.bars.length) return sb.from("my_candles").upsert({ trade_date: today(), key: k, bars: r.bars }, { onConflict: "user_id,trade_date,key" }).then(function (x) { if (x.error) problem("Could not save candles: " + x.error.message); });
+      }).catch(function () {});
+    });
+  }
+
+  // ---------------------------------------------------------------- choosing index and strike
+  function press(box, v) { document.querySelectorAll(box + " button").forEach(function (b) { b.setAttribute("aria-pressed", b.dataset.v === String(v)); }); }
+  function pickSymbol(s) {
+    S.symbol = s; S.chain = S.opt = null; press("#symbols", s); $("#idxTitle").textContent = s; $("#strike").innerHTML = ""; $("#optTitle").textContent = "Option premium"; show("opt", ""); lines();
+    problem("");
+    Promise.all([call({ action: "chain", symbol: s }), call({ action: "quotes", keys: [INDEX[s], VIX] })]).then(function (r) {
+      if (S.symbol !== s) return;
+      S.chain = r[0]; take(r[1].quotes); $("#expiry").textContent = S.chain.expiry || "-"; strikes();
+    }).catch(function (e) { problem(e.message); });
+  }
+  function strikes() {
+    if (!S.chain) return;
+    var side = $("#side").value, spot = (S.quotes[INDEX[S.symbol]] || {}).ltp || 0;
+    var l = S.chain.contracts.filter(function (c) { return c.side === side; }).sort(function (a, b) { return a.strike - b.strike; });
+    if (!l.length) return;
+    var atm = 0; l.forEach(function (c, i) { if (Math.abs(c.strike - spot) < Math.abs(l[atm].strike - spot)) atm = i; });
+    $("#strike").innerHTML = l.slice(Math.max(0, atm - 12), atm + 13).map(function (c) { return '<option value="' + esc(c.key) + '"' + (c === l[atm] ? " selected" : "") + ">" + c.strike + (c === l[atm] ? " (ATM)" : "") + "</option>"; }).join("");
+    pickStrike();
+  }
+  function pickStrike() {
+    S.opt = S.chain.contracts.filter(function (c) { return c.key === $("#strike").value; })[0];
+    $("#optTitle").textContent = S.opt.strike + " " + S.opt.side + " premium"; ["#limit", "#sl", "#tp"].forEach(function (s) { $(s).value = ""; });
+    subscribe(); poll(); reload(true); paint();
+  }
+  $("#symbols").addEventListener("click", function (e) { if (e.target.dataset.v) pickSymbol(e.target.dataset.v); });
+  $("#frames").addEventListener("click", function (e) { if (e.target.dataset.v) { S.frame = +e.target.dataset.v; press("#frames", S.frame); show("idx", INDEX[S.symbol], true); if (S.opt) show("opt", S.opt.key, true); } });
+  $("#side").addEventListener("change", strikes);
+  $("#strike").addEventListener("change", pickStrike);
+
+  // ---------------------------------------------------------------- start
+  function load() {
+    return sb.from("my_trades").select("*").order("id", { ascending: false }).limit(500).then(function (r) {
+      if (r.error) { problem("Could not load your trades: " + r.error.message); return; }
+      S.trades = r.data; draw(); lines(); subscribe();
+      if (S.trades.some(function (t) { return t.trade_date === today(); })) keepCandles();
+    });
+  }
+  var lastBars = 0, lastKeep = 0, timer = null;
+  function beat() {
+    var now = sec(), m = D.istMin(now), day = inHours(CLOSE);
+    $("#clock").textContent = new Date().toLocaleTimeString("en-GB", { timeZone: "Asia/Kolkata" }) + " IST";
+    if (day) {
+      if (!feedLive()) { if (now - wsStart > 15) connect(); if (now - lastPoll > 2) poll(); }
+      $("#feed").textContent = feedLive() ? "Live prices" : "Backup prices, every 2 seconds";
+    } else $("#feed").textContent = "Market closed";
+    if (now - lastBars > 60 && (day || (m >= OPEN && m < CLOSE))) { lastBars = now; reload(false); }
+    if (day && now - lastKeep > 300) keepCandles();
+    S.trades.filter(live).forEach(function (t) {
+      if (t._nodata) return;
+      if (t.trade_date !== today() || m >= CLOSE) catchUp(t);                    // finish it from the candles
+      else if (S.quotes[t.opt_key] && isFresh(t.opt_key)) watch(t);
+    });
+  }
+  function start() {
+    if (!charts.opt) { charts.opt = make("#optChart"); charts.idx = make("#idxChart"); press("#frames", 1); }
+    load(); pickSymbol([3, 4].indexOf(new Date(Date.now() + 19800000).getUTCDay()) >= 0 ? "SENSEX" : "NIFTY");   // Wed, Thu
+    clearInterval(timer); timer = setInterval(beat, 1000); beat();
+  }
+  var signedIn = null;
+  sb.auth.onAuthStateChange(function (_e, session) {
+    var now = !!session; if (now === signedIn) return;
+    signedIn = now; $("#login").hidden = now; $("#app").hidden = !now;
+    if (now) setTimeout(start, 0); else clearInterval(timer);
+  });
+  $("#login").addEventListener("submit", function (e) {
+    e.preventDefault(); $("#err").textContent = "";
+    sb.auth.signInWithPassword({ email: $("#email").value.trim(), password: $("#password").value }).then(function (r) { if (r.error) $("#err").textContent = r.error.message; });
+  });
+})();
+</script>
+</body>
+</html>
