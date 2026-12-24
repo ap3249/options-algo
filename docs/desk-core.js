@@ -65,6 +65,30 @@
     return "";
   }
 
+  // Strike rules. NIFTY: premium 10 to 25, the strike nearest to the index. SENSEX: premium 50 or more, at most
+  // 2 strikes out of the money, the farthest one that passes. Both need a tight spread and real volume.
+  var RULES = { NIFTY: { min: 10, max: 25, steps: 19, near: true, text: "premium 10 to 25, nearest to the index" }, SENSEX: { min: 50, max: Infinity, steps: 2, near: false, text: "premium 50 or more, at most 2 strikes out of the money" } };
+  // Strikes from ATM outwards, in the order to look at them
+  function candidates(symbol, contracts, side, spot) {
+    var l = contracts.filter(function (c) { return c.side === side; }).sort(function (a, b) { return a.strike - b.strike; }), atm = 0, out = [];
+    l.forEach(function (c, i) { if (Math.abs(c.strike - spot) < Math.abs(l[atm].strike - spot)) atm = i; });
+    for (var i = 0; i <= RULES[symbol].steps; i++) { var c = l[atm + (side === "CE" ? i : -i)]; if (c) out.push(c); }
+    return RULES[symbol].near ? out : out.reverse();
+  }
+  // Why a strike does not pass, or ""
+  function strikeProblem(symbol, q) {
+    var r = RULES[symbol];
+    if (!q || !(q.ask > 0) || !(q.bid > 0)) return "no buyer or seller";
+    if (q.ask < r.min || q.ask > r.max) return "premium " + q.ask.toFixed(2) + " is outside the rule";
+    if ((q.ask - q.bid) / q.ask > 0.01 && q.ask - q.bid > 0.101) return "the gap between bid and ask is too wide";
+    return q.volume != null && q.volume < 1000 ? "too little volume" : "";
+  }
+  // Stop loss and target from the entry price, in percent
+  function levels(price, slPct, tpPct) {
+    if (!(price > 0)) return { sl: 0, tp: 0 };
+    return { sl: Math.min(tick(price * (1 - slPct / 100)), tick(price - 0.05)), tp: Math.max(tick(price * (1 + tpPct / 100)), tick(price + 0.05)) };
+  }
+
   // Minimal reader for Upstox's MarketDataFeedV3 protobuf: { key: {ltp, bid, ask} }
   function decode(buf) {
     var v = new DataView(buf), u = new Uint8Array(buf), out = {};
@@ -107,6 +131,6 @@
     return out;
   }
 
-  var api = { EOD: EOD, tick: tick, istMin: istMin, charges: charges, result: result, closed: closed, opened: opened, step: step, replay: replay, check: check, decode: decode };
+  var api = { EOD: EOD, tick: tick, istMin: istMin, charges: charges, result: result, closed: closed, opened: opened, step: step, replay: replay, check: check, RULES: RULES, candidates: candidates, strikeProblem: strikeProblem, levels: levels, decode: decode };
   if (typeof module !== "undefined") module.exports = api; else root.Desk = api;
 })(this);

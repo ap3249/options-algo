@@ -48,20 +48,22 @@
       <span class="push muted" id="feed" role="status"></span>
     </div>
     <p class="loss" id="problem" role="alert"></p>
-    <div id="active"></div>
     <div class="grid">
       <div>
-        <div class="card"><div class="row"><h2 id="optTitle">Option premium</h2><span class="push seg" id="frames"><button type="button" data-v="1">1 min</button><button type="button" data-v="5">5 min</button></span></div><div class="chart" id="optChart"></div></div>
+        <div class="card"><div class="row"><h2 id="optTitle">Option premium</h2><span class="push seg" id="frames"><button type="button" data-v="1">1 min</button><button type="button" data-v="5">5 min</button></span></div><div class="chart" id="optChart"></div><p class="muted" id="hint" role="status"></p></div>
+        <div id="active"></div>
         <div class="card"><h2 id="idxTitle">Index</h2><div class="chart" id="idxChart"></div></div>
       </div>
       <form class="card" id="ticket">
         <h2>New trade</h2>
         <div class="two"><label>Side<select id="side"><option>CE</option><option>PE</option></select></label><label>Strike<select id="strike"></select></label></div>
-        <p class="muted">Expiry <span id="expiry">-</span></p>
+        <p class="muted">Expiry <span id="expiry">-</span>. <span id="rule"></span></p>
+        <button type="button" id="auto">Pick strike by rule</button>
         <p>LTP <b id="ltp">-</b> &nbsp; Bid <b id="bid">-</b> &nbsp; Ask <b id="ask">-</b></p>
         <div class="two"><label>Order<select id="type"><option value="limit">Limit</option><option value="market">Market</option></select></label><label>Lots<input id="lots" type="number" min="1" step="1" value="1"></label></div>
         <label id="limitBox" style="margin-top:10px">Limit price<input id="limit" type="number" step="0.05" min="0"></label>
         <div class="two"><label>Stop loss<input id="sl" type="number" step="0.05" min="0"></label><label>Target<input id="tp" type="number" step="0.05" min="0"></label></div>
+        <div class="two"><label>Stop %<input id="slPct" type="number" step="0.25" min="0.25" max="90"></label><label>Target %<input id="tpPct" type="number" step="0.25" min="0.25"></label></div>
         <p class="muted" id="risk"></p>
         <label style="margin-top:10px">Why this trade?<textarea id="reason" maxlength="1000" placeholder="What do you see on the premium and on the index?"></textarea></label>
         <p class="loss" id="ticketErr" role="alert"></p>
@@ -136,6 +138,7 @@
   }
   function take(quotes) {
     Object.keys(quotes).forEach(function (k) {
+      if (quotes[k].volume == null && S.quotes[k]) quotes[k].volume = S.quotes[k].volume;
       S.quotes[k] = quotes[k]; fresh[k] = sec();
       if (inHours(CLOSE)) grow(k, quotes[k].ltp);
     });
@@ -191,6 +194,13 @@
     var q = S.opt && S.quotes[S.opt.key], type = $("#type").value;
     return { type: type, price: type === "market" ? (q ? q.ask : 0) : D.tick(+$("#limit").value), sl: D.tick(+$("#sl").value), tp: D.tick(+$("#tp").value), lots: +$("#lots").value, reason: $("#reason").value.trim() };
   }
+  var DEFAULT_PCT = { slPct: 3, tpPct: 5 }, touched = {};
+  Object.keys(DEFAULT_PCT).forEach(function (k) { var v; try { v = +localStorage.getItem("desk_" + k); } catch (e) {} $("#" + k).value = v > 0 ? v : DEFAULT_PCT[k]; });
+  function autofill() {                                      // a level the user set himself is left alone
+    var l = D.levels(form().price, +$("#slPct").value, +$("#tpPct").value), moved = false;
+    ["sl", "tp"].forEach(function (k) { var v = l[k] > 0 ? String(l[k]) : ""; if (!touched[k] && $("#" + k).value !== v) { $("#" + k).value = v; moved = true; } });
+    return moved;
+  }
   function base(o) {
     return { trade_date: today(), symbol: S.symbol, side: S.opt.side, strike: S.opt.strike, expiry: S.chain.expiry, opt_key: S.opt.key, lots: o.lots, qty: o.lots * S.opt.lot,
       order_type: o.type, limit_price: o.price || null, sl: o.sl || null, tp: o.tp || null, entry_reason: o.reason };
@@ -201,7 +211,7 @@
       $("#buy").disabled = $("#skip").disabled = false;
       if (r.error) { $("#ticketErr").textContent = "Could not save: " + r.error.message; return; }
       S.trades.unshift(r.data[0]); r.data[0]._seen = sec();
-      ["#limit", "#sl", "#tp", "#reason"].forEach(function (s) { $(s).value = ""; });
+      ["#limit", "#sl", "#tp", "#reason"].forEach(function (s) { $(s).value = ""; }); touched = {};
       $("#ticketErr").textContent = ""; subscribe(); draw(); lines(); keepCandles(); paint();
     });
   }
@@ -243,7 +253,7 @@
   }
   function draw() {
     var keep = {}, on = document.activeElement, where = on && on.dataset && on.dataset.f && on.closest("[data-id]") ? [on.closest("[data-id]").dataset.id, on.dataset.f] : null;
-    document.querySelectorAll("#active [data-id]").forEach(function (c) { c.querySelectorAll("input,textarea").forEach(function (i) { if (i.value !== i.defaultValue) keep[c.dataset.id + i.dataset.f] = i.value; }); });
+    document.querySelectorAll("#active [data-id]").forEach(function (c) { c.querySelectorAll("input,textarea").forEach(function (i) { if (i.value !== i.defaultValue && document.activeElement === i || i.tagName === "TEXTAREA" && i.value) keep[c.dataset.id + i.dataset.f] = i.value; }); });
     var list = S.trades.filter(function (t) { return live(t) || (t.status === "closed" && !t.exit_reason); });
     $("#active").innerHTML = list.map(card).join("");
     document.querySelectorAll("#active [data-id]").forEach(function (c) { c.querySelectorAll("input,textarea").forEach(function (i) { var v = keep[c.dataset.id + i.dataset.f]; if (v != null) i.value = v; }); });
@@ -277,11 +287,24 @@
       if (!(q.bid > 0)) return fail("There is no buyer right now.");
       return change(t, Object.assign(D.closed(t, q.bid, "MANUAL", sec()), { exit_reason: y }), false);
     }
-    var sl = D.tick(+get("sl").value), tp = D.tick(+get("tp").value), p = t.status === "open" ? q.bid : +t.limit_price;
-    if (!(sl > 0 && sl < p)) return fail("The stop loss must be below " + p + ".");
-    if (!(tp > p)) return fail("The target must be above " + p + ".");
-    change(t, { sl: sl, tp: tp, changes: (t.changes || []).concat([{ at: new Date().toISOString(), sl: [+t.sl, sl], tp: [+t.tp, tp], bid: q.bid }]) }, false);
+    fail(move(t, { sl: +get("sl").value, tp: +get("tp").value }));
   });
+  // Moves the stop, target or waiting limit of a saved trade. Returns the problem, or "".
+  function move(t, to) {
+    if (t._busy) return "One moment, still saving.";
+    if (!isFresh(t.opt_key) || !inHours(CLOSE)) return "Waiting for a live price.";
+    var q = S.quotes[t.opt_key], n = {}, log = { at: new Date().toISOString(), bid: q.bid };
+    ["sl", "tp", "limit_price"].forEach(function (k) { n[k] = D.tick(to[k] != null ? to[k] : +t[k]); });
+    var p = t.status === "open" ? q.bid : n.limit_price;
+    if (!(n.sl > 0 && n.sl < p)) return "The stop loss must be below " + p + ".";
+    if (!(n.tp > p)) return "The target must be above " + p + ".";
+    var keys = Object.keys(to).filter(function (k) { return n[k] !== +t[k]; }), row = {};
+    if (!keys.length) return "";
+    keys.forEach(function (k) { row[k] = n[k]; log[k] = [+t[k], n[k]]; });
+    row.changes = (t.changes || []).concat([log]);
+    change(t, row, false);
+    return "";
+  }
 
   // ---------------------------------------------------------------- numbers that move
   function paint() {
@@ -293,14 +316,24 @@
       if (!el || !p) return;
       el.innerHTML = t.status === "open" && p.bid > 0 ? money(D.result(t, +t.entry_price, p.bid).net) + ' <span class="muted">bid ' + p.bid.toFixed(2) + "</span>" : '<span class="muted">ask ' + (p.ask || 0).toFixed(2) + "</span>";
     });
+    if ($("#type").value === "market" && autofill()) lines();
+    var bad = S.opt && q ? D.strikeProblem(S.symbol, q) : "";
+    $("#rule").textContent = S.symbol ? "Rule: " + D.RULES[S.symbol].text + (S.opt && q ? (bad ? ". This strike does not pass: " + bad + "." : ". This strike passes.") : ".") : "";
     var o = form(), t = S.opt && { qty: o.lots * S.opt.lot };
     $("#risk").innerHTML = t && t.qty > 0 && o.price > 0 ? "Cost \u20B9" + Math.round(o.price * t.qty).toLocaleString("en-IN") + (o.sl > 0 && o.sl < o.price ? ". Stop: " + money(D.result(t, o.price, o.sl).net) : "") + (o.tp > o.price ? ". Target: " + money(D.result(t, o.price, o.tp).net) : "") : "";
   }
-  $("#ticket").addEventListener("input", function () { $("#limitBox").hidden = $("#type").value === "market"; paint(); lines(); });
+  $("#ticket").addEventListener("input", function (e) {
+    var id = e.target.id;
+    if (id === "sl" || id === "tp") touched[id] = e.target.value !== "";
+    if (id === "slPct" || id === "tpPct") { touched[id.slice(0, 2)] = false; try { localStorage.setItem("desk_" + id, e.target.value); } catch (x) {} }
+    $("#limitBox").hidden = $("#type").value === "market";
+    if (id !== "sl" && id !== "tp") autofill();
+    paint(); lines();
+  });
 
   // ---------------------------------------------------------------- charts
   var css = getComputedStyle(document.documentElement), col = function (n) { return css.getPropertyValue(n).trim(); };
-  var charts = {}, marks = [];
+  var charts = {};
   function make(id) {
     var c = LightweightCharts.createChart($(id), { autoSize: true, layout: { background: { color: "transparent" }, textColor: col("--muted") }, grid: { vertLines: { visible: false }, horzLines: { color: col("--rule") } },
       rightPriceScale: { borderColor: col("--rule") }, timeScale: { borderColor: col("--rule"), timeVisible: true, secondsVisible: false }, crosshair: { mode: 0 } });
@@ -337,13 +370,78 @@
     var b = o ? bars(o).then(function () { if (S.opt && o === S.opt.key) { show("opt", o, fit); lines(); } }) : null;
     return Promise.all([a, b]).catch(function (e) { problem(e.message); });
   }
+  // Lines on the premium chart. Drag one, or click it and then click the new price.
+  var handles = [], selected = null, drag = null, range = null;
   function lines() {
-    marks.forEach(function (m) { charts.opt.s.removePriceLine(m); }); marks = [];
-    if (!S.opt) return;
-    var add = function (p, title, c, dash) { if (p > 0) marks.push(charts.opt.s.createPriceLine({ price: p, color: col(c), lineWidth: 1, lineStyle: dash ? 2 : 0, axisLabelVisible: true, title: title })); };
-    var mine = S.trades.filter(function (t) { return live(t) && t.opt_key === S.opt.key; });
-    mine.forEach(function (t) { add(+(t.entry_price || t.limit_price), t.status === "open" ? "Bought" : "Limit", "--ink"); add(+t.sl, "Stop", "--loss"); add(+t.tp, "Target", "--gain"); });
-    var o = form(); if (o.type === "limit") add(o.price, "New limit", "--ink", true); add(o.sl, "New stop", "--loss", true); add(o.tp, "New target", "--gain", true);
+    if (drag) return;
+    handles.forEach(function (h) { charts.opt.s.removePriceLine(h.line); }); handles = [];
+    if (S.opt) {
+      var add = function (id, price, title, c, dash, set) {
+        if (!(price > 0)) return;
+        handles.push({ id: id, price: price, title: title, set: set, line: charts.opt.s.createPriceLine({ price: price, color: col(c), lineWidth: selected === id ? 4 : 2, lineStyle: dash ? 2 : 0, axisLabelVisible: true, title: title }) });
+      };
+      S.trades.filter(function (t) { return live(t) && t.opt_key === S.opt.key; }).forEach(function (t) {
+        var mover = function (k) { return function (p) { var o = {}; o[k] = p; return move(t, o); }; };
+        if (t.status === "open") add(t.id + ":buy", +t.entry_price, "Bought", "--ink"); else add(t.id + ":limit", +t.limit_price, "Limit", "--ink", false, mover("limit_price"));
+        add(t.id + ":sl", +t.sl, "Stop", "--loss", false, mover("sl")); add(t.id + ":tp", +t.tp, "Target", "--gain", false, mover("tp"));
+      });
+      var typed = function (k) { return function (p) { $("#" + k).value = p; if (k === "limit") autofill(); else touched[k] = true; paint(); return ""; }; }, o = form();
+      if (o.type === "limit") add("new:limit", o.price, "New limit", "--ink", true, typed("limit"));
+      add("new:sl", o.sl, "New stop", "--loss", true, typed("sl")); add("new:tp", o.tp, "New target", "--gain", true, typed("tp"));
+    }
+    if (selected && !handles.some(function (h) { return h.id === selected; })) selected = null;
+    if (!drag) charts.opt.s.applyOptions({});                // lets the scale make room for the lines
+    hint();
+  }
+  function hint(m) {
+    var h = handles.filter(function (x) { return x.id === selected; })[0], free = handles.some(function (x) { return x.set; });
+    $("#hint").textContent = m || (h ? h.title + " selected. Click the new price on the chart, or press Esc." : free ? "Drag a line, or click it and then click the new price." : "Enter a limit price to see its stop and target lines here.");
+  }
+  function scale(original) {                                 // all lines stay visible; frozen while one is dragged
+    var r = original(); if (!r || !r.priceRange) return r;
+    if (drag && range) return { priceRange: range, margins: r.margins };
+    var lo = r.priceRange.minValue, hi = r.priceRange.maxValue;
+    handles.forEach(function (h) { if (h.price > lo * 0.5 && h.price < hi * 2) { lo = Math.min(lo, h.price); hi = Math.max(hi, h.price); } });
+    range = { minValue: lo, maxValue: hi };
+    return { priceRange: range, margins: r.margins };
+  }
+  function place(h, y) {
+    var p = D.tick(charts.opt.s.coordinateToPrice(y));
+    var bad = p > 0 ? h.set(p) : "That price is not possible.";
+    selected = null; lines(); if (bad) hint(bad);
+  }
+  function grips() {
+    var box = $("#optChart"), Y = function (e) { return e.clientY - box.getBoundingClientRect().top; };
+    var near = function (e) {
+      var best = null, d = e.pointerType === "touch" ? 20 : 9;
+      handles.forEach(function (h) { if (!h.set) return; var x = Math.abs(charts.opt.s.priceToCoordinate(h.price) - Y(e)); if (x < d) { d = x; best = h; } });
+      return best;
+    };
+    var hold = function (on) { charts.opt.c.applyOptions({ handleScroll: !on, handleScale: !on }); };
+    box.addEventListener("pointerdown", function (e) {
+      if (e.button) return;
+      var h = near(e), s = handles.filter(function (x) { return x.id === selected; })[0];
+      if (!h && !s) return;
+      var same = s && Math.abs(charts.opt.s.priceToCoordinate(s.price) - Y(e)) <= 3;   // a click right on the chosen line lets it go
+      drag = s ? { h: s, y: Y(e), placing: !same } : { h: h, y: Y(e) };
+      hold(true); box.setPointerCapture(e.pointerId);
+    }, true);
+    box.addEventListener("pointermove", function (e) {
+      if (!drag) { box.style.cursor = near(e) ? "ns-resize" : ""; return; }
+      if (drag.placing) return;
+      if (Math.abs(Y(e) - drag.y) > 4) drag.moved = true;
+      if (drag.moved) { var p = D.tick(charts.opt.s.coordinateToPrice(Y(e))); if (p > 0) { drag.h.line.applyOptions({ price: p }); hint(drag.h.title + " " + p.toFixed(2)); } }
+    });
+    var end = function (e) {
+      if (!drag) return;
+      var d = drag; drag = null; hold(false);
+      if (e.type === "pointercancel") return lines();
+      if (d.moved || d.placing) return place(d.h, Y(e));
+      selected = selected === d.h.id ? null : d.h.id; lines();
+    };
+    box.addEventListener("pointerup", end); box.addEventListener("pointercancel", end);
+    box.addEventListener("touchmove", function (e) { if (drag) e.preventDefault(); }, { passive: false });
+    document.addEventListener("keydown", function (e) { if (e.key === "Escape" && selected) { selected = null; lines(); } });
   }
 
   // Whole-day candles of today's traded and skipped options, kept for finding the rules later
@@ -368,23 +466,34 @@
       S.chain = r[0]; take(r[1].quotes); $("#expiry").textContent = S.chain.expiry || "-"; strikes();
     }).catch(function (e) { problem(e.message); });
   }
-  function strikes() {
+  var choosing = 0;
+  function strikes() {                                       // picks the strike by the rules; the user can change it
     if (!S.chain) return;
-    var side = $("#side").value, spot = (S.quotes[INDEX[S.symbol]] || {}).ltp || 0;
-    var l = S.chain.contracts.filter(function (c) { return c.side === side; }).sort(function (a, b) { return a.strike - b.strike; });
-    if (!l.length) return;
-    var atm = 0; l.forEach(function (c, i) { if (Math.abs(c.strike - spot) < Math.abs(l[atm].strike - spot)) atm = i; });
-    $("#strike").innerHTML = l.slice(Math.max(0, atm - 12), atm + 13).map(function (c) { return '<option value="' + esc(c.key) + '"' + (c === l[atm] ? " selected" : "") + ">" + c.strike + (c === l[atm] ? " (ATM)" : "") + "</option>"; }).join("");
-    pickStrike();
+    var side = $("#side").value, spot = (S.quotes[INDEX[S.symbol]] || {}).ltp || 0, turn = ++choosing, sym = S.symbol;
+    var look = D.candidates(sym, S.chain.contracts, side, spot);
+    if (!look.length) return;
+    call({ action: "quotes", keys: look.map(function (c) { return c.key; }) }).catch(function (e) { problem(e.message); return { quotes: {} }; }).then(function (r) {
+      if (turn !== choosing) return;
+      var pick = look.filter(function (c) { return !D.strikeProblem(sym, r.quotes[c.key]); })[0];
+      if (!pick) pick = look.reduce(function (a, c) { return Math.abs(c.strike - spot) < Math.abs(a.strike - spot) ? c : a; });
+      var l = S.chain.contracts.filter(function (c) { return c.side === side; }).sort(function (a, b) { return a.strike - b.strike; });
+      var lo = Math.min(spot, pick.strike), hi = Math.max(spot, pick.strike), gap = l.length > 1 ? l[1].strike - l[0].strike : 50;
+      $("#strike").innerHTML = l.filter(function (c) { return c.strike >= lo - 10 * gap && c.strike <= hi + 10 * gap; }).map(function (c) {
+        var q = r.quotes[c.key];
+        return '<option value="' + esc(c.key) + '"' + (c === pick ? " selected" : "") + ">" + c.strike + (q && q.ltp ? " (" + q.ltp.toFixed(1) + ")" : "") + "</option>";
+      }).join("");
+      take(r.quotes); pickStrike();
+    });
   }
   function pickStrike() {
     S.opt = S.chain.contracts.filter(function (c) { return c.key === $("#strike").value; })[0];
-    $("#optTitle").textContent = S.opt.strike + " " + S.opt.side + " premium"; ["#limit", "#sl", "#tp"].forEach(function (s) { $(s).value = ""; });
+    $("#optTitle").textContent = S.opt.strike + " " + S.opt.side + " premium"; ["#limit", "#sl", "#tp"].forEach(function (s) { $(s).value = ""; }); touched = {}; selected = null;
     subscribe(); poll(); reload(true); paint();
   }
   $("#symbols").addEventListener("click", function (e) { if (e.target.dataset.v) pickSymbol(e.target.dataset.v); });
   $("#frames").addEventListener("click", function (e) { if (e.target.dataset.v) { S.frame = +e.target.dataset.v; press("#frames", S.frame); show("idx", INDEX[S.symbol], true); if (S.opt) show("opt", S.opt.key, true); } });
   $("#side").addEventListener("change", strikes);
+  $("#auto").addEventListener("click", strikes);
   $("#strike").addEventListener("change", pickStrike);
 
   // ---------------------------------------------------------------- start
@@ -412,7 +521,7 @@
     });
   }
   function start() {
-    if (!charts.opt) { charts.opt = make("#optChart"); charts.idx = make("#idxChart"); press("#frames", 1); }
+    if (!charts.opt) { charts.opt = make("#optChart"); charts.idx = make("#idxChart"); press("#frames", 1); charts.opt.s.applyOptions({ autoscaleInfoProvider: scale }); grips(); }
     load(); pickSymbol([3, 4].indexOf(new Date(Date.now() + 19800000).getUTCDay()) >= 0 ? "SENSEX" : "NIFTY");   // Wed, Thu
     clearInterval(timer); timer = setInterval(beat, 1000); beat();
   }

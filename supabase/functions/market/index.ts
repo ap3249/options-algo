@@ -53,7 +53,7 @@ Deno.serve(async (req: Request) => {
       const out: Record<string, unknown> = {};
       // deno-lint-ignore no-explicit-any
       for (const v of Object.values(data ?? {}) as any[]) {
-        out[v.instrument_token] = { ltp: v.last_price, bid: v.depth?.buy?.[0]?.price ?? 0, ask: v.depth?.sell?.[0]?.price ?? 0 };
+        out[v.instrument_token] = { ltp: v.last_price, bid: v.depth?.buy?.[0]?.price ?? 0, ask: v.depth?.sell?.[0]?.price ?? 0, volume: v.volume ?? 0 };
       }
       return reply(200, { quotes: out });
     }
