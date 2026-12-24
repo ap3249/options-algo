@@ -9,7 +9,7 @@ Strategy rules (all in this one file):
   * Mon/Tue trade NIFTY, Wed/Thu trade SENSEX, no trades on Friday
   * from 10:15 the trend is read every 30 minutes (AI and number rules must agree, rules alone if the AI is down): UP -> CE, DOWN -> PE,
     SIDEWAYS -> PE near the top of the range, CE near its bottom, nothing in the middle. A change needs 2 equal readings
-  * entry is read on the OPTION PREMIUM (LTP every 2 seconds): the premium must first FALL, then go flat
+  * entry is read on the OPTION PREMIUM (live websocket LTP, REST every 2 seconds as backup): the premium must first FALL, then go flat
     (consolidate), and the buy happens at the cheap end of that flat box. No 1-minute candle confirmation.
   * India VIX band + 5-minute bar range must be neither too low nor too high
   * instruments: Nifty (NSE) and, optionally, Sensex (BSE) weekly options
@@ -89,7 +89,8 @@ BAR = timedelta(minutes=5)
 class LiveOpts:
     min_opt_volume: int = 1000      # option volume traded today (quantity)
     max_spread_pct: float = 1.0     # (ask-bid)/ask; with a 2% target a wide spread kills the edge
-    poll_sec: float = 2.0           # how often LTP is read (entry and exit)
+    poll_sec: float = 2.0           # how often LTP is read (entry and exit) without the websocket
+    feed_poll_sec: float = 0.5      # the same while the websocket delivers prices
     bar_grace_sec: int = 8          # wait after the 5-min boundary so the candle is published
     max_runtime_min: int = 345      # GitHub jobs are killed at 6h; stop cleanly before that
     uptick_step: float = 0.10       # buy once LTP is this much above the price at setup time
@@ -318,10 +319,112 @@ def detect_setup(cfg: Config, bars: pd.DataFrame):
 
 
 # --------------------------------------------------------------------------- Upstox client
+REST_EVERY = 2.0        # seconds between REST price calls while the websocket has no price
+
+
+class PriceFeed:
+    """Upstox market data websocket. Keeps the latest price of every wanted key in memory.
+
+    Upstox pushes each change, so reading a price costs no API request. If nothing arrives for STALE seconds
+    the old prices are not trusted any more (get() returns None) and the connection is opened again."""
+    STALE, RETRY = 5.0, 15.0
+
+    def __init__(self, token: str, ticks_path: str | None = None):
+        self.token, self.keys, self.data = token, set(), {}
+        self.ws, self.is_open = None, False
+        self.last_msg = self.started = 0.0
+        self.error = ""
+        self.lock = threading.Lock()
+        self.ticks = open(ticks_path, "a", encoding="utf-8") if ticks_path else None
+
+    @property
+    def live(self) -> bool:
+        return self.is_open and time.time() - self.last_msg < self.STALE
+
+    def get(self, key: str) -> dict | None:
+        return self.data.get(key) if self.live else None
+
+    def want(self, keys: list[str]):
+        new = [k for k in keys if k not in self.keys]
+        self.keys.update(new)
+        now = time.time()
+        if not self.live and now - self.started > self.RETRY:
+            self.connect()
+        elif new and self.is_open:
+            try:
+                self.ws.subscribe(new, "full")
+            except Exception as e:
+                self.error, self.is_open = str(e)[:150], False
+
+    def connect(self):
+        self.close()
+        self.started, self.data = time.time(), {}
+        conf = upstox_client.Configuration()
+        conf.access_token = self.token
+        ws = upstox_client.MarketDataStreamerV3(upstox_client.ApiClient(conf), [], "full")
+        ws.auto_reconnect(False)                            # want() reconnects, so there is one place for it
+        self.ws = ws
+
+        def opened():
+            if ws is not self.ws:
+                return
+            ws.subscribe(list(self.keys), "full")
+            self.last_msg, self.is_open = time.time(), True
+            missed = self.keys - ws.subscriptions["full"]   # asked for while the socket was opening
+            if missed:
+                ws.subscribe(list(missed), "full")
+
+        def lost(*a):
+            if ws is self.ws:
+                self.is_open, self.error = False, str(a)[:150]
+
+        ws.on("open", opened)
+        ws.on("message", lambda m: self.on_message(m) if ws is self.ws else None)
+        ws.on("error", lost)
+        ws.on("close", lost)
+        ws.connect()
+
+    def on_message(self, msg: dict):
+        self.last_msg = time.time()
+        for key, f in (msg.get("feeds") or {}).items():
+            full = f.get("fullFeed") or {}
+            ff = full.get("marketFF") or full.get("indexFF") or {}
+            ltp = (ff.get("ltpc") or {}).get("ltp")
+            if not ltp:
+                continue
+            book = (ff.get("marketLevel") or {}).get("bidAskQuote") or [{}]
+            bid, ask = float(book[0].get("bidP") or 0), float(book[0].get("askP") or 0)
+            old = self.data.get(key)
+            self.data[key] = {"last_price": float(ltp), "volume": float(ff.get("vtt") or 0),
+                              "depth": {"buy": [{"price": bid}], "sell": [{"price": ask}]}}
+            if self.ticks and (old is None or old["last_price"] != ltp or old["depth"] != self.data[key]["depth"]):
+                with self.lock:
+                    if self.ticks:
+                        self.ticks.write(f"{now_ist():%H:%M:%S.%f},{key},{ltp},{bid},{ask}\n")
+
+    def close(self, final: bool = False):
+        ws, self.ws, self.is_open = self.ws, None, False
+        if ws is not None:
+            try:
+                ws.disconnect()
+            except Exception:
+                pass
+        if final and self.ticks:
+            with self.lock:
+                self.ticks.close()
+                self.ticks = None
+
+
 class UpstoxClient:
     def __init__(self, token: str):
         self.s = requests.Session()
         self.s.headers.update({"Accept": "application/json", "Authorization": f"Bearer {token}"})
+        self.feed: PriceFeed | None = None      # live prices, see start_feed()
+        self.used: dict[str, float] = {}        # key -> last time it was asked for
+        self.rest: dict[str, tuple] = {}        # key -> (time, quote) from the REST fallback
+
+    def start_feed(self, ticks_path: str | None = None):
+        self.feed = PriceFeed(self.s.headers["Authorization"].split(" ", 1)[1], ticks_path)
 
     def _get(self, path: str, params: dict | None = None, tries: int = 3) -> dict:
         last: Exception | None = None
@@ -345,6 +448,23 @@ class UpstoxClient:
         raise last if last else RuntimeError("request failed")
 
     def quotes(self, keys: list[str]) -> dict:
+        """Prices from the websocket feed. Keys it does not have yet come from REST, at most one call per
+        REST_EVERY seconds for all of them together, so the API rate limit is never reached."""
+        if self.feed is None:
+            return self.rest_quotes(keys)
+        now = time.time()
+        self.used.update({k: now for k in keys})
+        self.feed.want(keys)
+        out = {k: q for k in keys if (q := self.feed.get(k))}
+        missing = [k for k in keys if k not in out]
+        if any(now - self.rest.get(k, (0, None))[0] > REST_EVERY for k in missing):
+            ask = [k for k, t in self.used.items() if now - t < 10 and not self.feed.get(k)]
+            got = self.rest_quotes(ask)
+            self.rest.update({k: (now, got.get(k)) for k in ask})
+        out.update({k: self.rest[k][1] for k in missing if self.rest[k][1]})
+        return out
+
+    def rest_quotes(self, keys: list[str]) -> dict:
         """Full market quotes, re-keyed by instrument key (e.g. 'NSE_FO|12345')."""
         data = self._get("/v3/market-quote/quotes", {"instrument_key": ",".join(keys)}).get("data", {})
         return {v.get("instrument_token", k): v for k, v in data.items()}
@@ -1521,40 +1641,22 @@ class LiveEngine:
 
     def wait_for_uptick(self, sym: str, key: str) -> bool:
         """True as soon as LTP trades at least uptick_step above the price at setup time."""
-        conf = upstox_client.Configuration()
-        conf.access_token = os.environ["UPSTOX_ACCESS_TOKEN"]
-        ws = upstox_client.MarketDataStreamerV3(upstox_client.ApiClient(conf), [key], "ltpc")
-        up, ref, errors = threading.Event(), [], []
-
-        def on_message(msg):
-            ltp = (((msg.get("feeds") or {}).get(key) or {}).get("ltpc") or {}).get("ltp")
-            if not ltp:
-                return
-            if not ref:
-                ref.append(ltp)                      # price when the setup was found
-            elif ltp >= ref[0] + self.o.uptick_step - 1e-9:
-                up.set()
-
-        ws.on("message", on_message)
-        ws.on("error", lambda e: errors.append(str(e)[:150]))
-        ws.connect()
-        try:
-            end = time.time() + self.o.uptick_timeout_sec
-            moved = False
-            while not moved and time.time() < end:          # keep the open comparisons priced while waiting
-                moved = up.wait(max(0.0, min(self.o.poll_sec, end - time.time())))
-                if not moved:
-                    self.poll_tests(now_ist())
-        finally:
-            ws.disconnect()
-        if moved:
-            self.log(f"{sym}: premium moved up from {ref[0]:.2f}, buying", kind="scan")
-        elif not ref:
-            self.log(f"{sym}: no live price from the websocket, setup skipped. "
-                     f"{errors[-1] if errors else ''}", kind="error")
-        else:
-            self.log(f"{sym}: premium did not move above {ref[0]:.2f}, setup skipped", kind="scan")
-        return moved
+        ref, end, checked = 0.0, time.time() + self.o.uptick_timeout_sec, time.time()
+        while time.time() < end:
+            ltp = float((self.c.quotes([key]).get(key) or {}).get("last_price") or 0)
+            if ltp > 0 and not ref:
+                ref = ltp                                   # price when the setup was found
+            elif ref and ltp >= ref + self.o.uptick_step - 1e-9:
+                self.log(f"{sym}: premium moved up from {ref:.2f}, buying", kind="scan")
+                return True
+            if time.time() - checked >= self.o.feed_poll_sec:   # open shadow trades keep their stops meanwhile
+                checked = time.time()
+                self.poll_tests(now_ist())
+                self.poll_variants(now_ist())
+            time.sleep(0.05)
+        self.log(f"{sym}: premium did not move above {ref:.2f}, setup skipped" if ref else
+                 f"{sym}: no live price, setup skipped", kind="scan" if ref else "error")
+        return False
 
     def try_enter(self, now: datetime, sym: str, side: str, vix: float, leg: float, contract: dict | None = None):
         cfg = self.cfg
@@ -1699,6 +1801,8 @@ def run(engine: LiveEngine, opts: LiveOpts):
     if ts and ts[:10] != engine.day.isoformat():
         stop(f"Index last tick is from {ts[:10]}, not today - market looks closed (holiday?).", "skipped_holiday")
 
+    engine.c.start_feed(engine.log_path.replace("live_log_", "live_ticks_"))
+    feed_live = None
     engine.restore(now_ist())
     now = now_ist()
     next_bar = now.replace(second=0, microsecond=0) - timedelta(minutes=now.minute % 5) + BAR
@@ -1736,7 +1840,13 @@ def run(engine: LiveEngine, opts: LiveOpts):
             if engine.pos is None and (engine.halted or now.time() >= cfg.squareoff):
                 status = "done"
                 break
-            time.sleep(opts.poll_sec)
+            feed = engine.c.feed
+            if feed.live != feed_live and (feed.live or time.time() - feed.started > 5):
+                feed_live = feed.live
+                engine.log("Price feed: live websocket" if feed_live else
+                           f"Price feed: websocket down, using REST every {REST_EVERY:g}s. {feed.error}",
+                           now, kind="info" if feed_live else "error")
+            time.sleep(opts.feed_poll_sec if feed.live else opts.poll_sec)
     except KeyboardInterrupt:
         status = "stopped"
         if engine.pos is not None:
@@ -1747,6 +1857,7 @@ def run(engine: LiveEngine, opts: LiveOpts):
             engine.log("Run ended with an error - see the GitHub Actions log.", now_ist(), kind="error")
         engine.poll_tests(now_ist(), reason="RUN_END")
         engine.poll_variants(now_ist(), reason="RUN_END")
+        engine.c.feed.close(final=True)
         engine.report(now_ist())
         engine.finished = True
         engine.push_status(now_ist(), force=True)

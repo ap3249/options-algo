@@ -10,3 +10,4 @@ bot/instruments_*.json.gz
 instruments_*.json.gz
 live_log_*.txt
 live_trades_*.csv
+live_ticks_*.txt

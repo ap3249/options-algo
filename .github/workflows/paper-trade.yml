@@ -43,5 +43,6 @@ jobs:
           path: |
             bot/live_log_*.txt
             bot/live_trades_*.csv
+            bot/live_ticks_*.txt
           if-no-files-found: ignore
           retention-days: 30
