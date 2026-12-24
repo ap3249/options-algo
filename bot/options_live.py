@@ -139,6 +139,9 @@ class Config:
     low_box_lift: float = 0.10          # price must already be this share of the box above its recent low
     # target/stop pairs (% of premium) tracked in parallel on every entry, for comparison only
     test_exits: str = "2/2.75,3/3,5/3,7/5"
+    # shadow variants "name:min-max box %:target/stop %", recorded only, never touch paper P&L ("" = off)
+    variants: str = "A:3-15:2/2.75,B:3-15:5/3,C:15-30:7/5,D:15-30:10/6,E:30-40:12/8"
+    variant_risk_pct: float = 1.0       # capital lost if a variant's stop is hit (same rupee risk for all)
     zone_strong_touches: int = 2        # box with this many bounces off its cheap end = strong zone: no cooldown after a non-stop exit
     trend_min_move_pct: float = 0.15    # price must be at least this far from the day's open
     trend_mode: str = "both"            # "both" (AI and rules must agree; rules alone if the AI is down), "ai", "rules"
@@ -218,6 +221,21 @@ def parse_exits(text: str) -> list[tuple[float, float]]:
             continue
         if tp > 0 and sl > 0:
             out.append((tp, sl))
+    return out
+
+
+def parse_variants(text: str) -> list[tuple]:
+    """'C:15-30:7/5' -> ('C', 15.0, 30.0, 7.0, 5.0); bad entries are ignored."""
+    out = []
+    for part in str(text).split(","):
+        try:
+            name, rng, ex = part.strip().split(":")
+            lo, hi = map(float, rng.split("-"))
+            tp, sl = map(float, ex.split("/"))
+        except ValueError:
+            continue
+        if sl > 0:
+            out.append((name, lo, hi, tp, sl))
     return out
 
 
@@ -508,6 +526,9 @@ class LiveEngine:
         self.equity = cfg.capital
         self.pos: dict | None = None
         self.tests: list[dict] = []     # open target/stop comparisons, see test_exits
+        self.vopen: dict = {}          # (variant, symbol) -> open shadow trade
+        self.vdone: dict = {}          # (variant, symbol) -> net results
+        self.vwait: dict = {}          # (variant, symbol) -> no entry before this time
         self.test_done: dict[tuple, list] = {}   # (target, stop) -> net results today
         self.trades: list[dict] = []
         self.realized = 0.0             # OFFICIAL P&L: frozen once the daily limit is hit
@@ -800,6 +821,80 @@ class LiveEngine:
                      meta={"type": "exit_test", "tp": t["tp"], "sl": t["sl"], "net": round(net, 2), "reason": why,
                            "entry_ts": t["ts"].isoformat(), "mode": self.cfg.entry_mode})
         self.tests = still
+
+    # ---- shadow variants: own entries and exits, side by side on the same live data
+    def poll_variants(self, now: datetime, reason: str = ""):
+        """`reason` closes every open variant trade at the last bid."""
+        cfg = self.cfg
+        for k, t in list(self.vopen.items()):
+            q = self.c.quotes([t["key"]]).get(t["key"]) or {}
+            bid = best_price(q, "buy")
+            if bid > 0:
+                t["bid"] = bid
+            why = reason or ("EOD" if now.time() >= cfg.squareoff else "")
+            if not why and bid > 0:
+                if bid <= t["entry"] * (1 - t["sl"] / 100):
+                    why = "SL"
+                elif bid >= t["entry"] * (1 + t["tp"] / 100):
+                    why = "TP"
+                elif cfg.max_hold_min and (now - t["ts"]).total_seconds() >= cfg.max_hold_min * 60:
+                    why = "TIME"
+            if why:
+                self.close_variant(now, k, why)
+        if reason or not (cfg.entry_start <= now.time() <= cfg.entry_end):
+            return
+        variants = parse_variants(cfg.variants)
+        for sym in self.symbols:
+            tr = self.trend.get(sym)
+            if not variants or not tr:
+                continue
+            key = self.ins["spot"][sym]
+            px = float((self.c.quotes([key]).get(key) or {}).get("last_price") or 0)
+            side = self.side_now(tr, px)[0] if px > 0 else None
+            inv = tr.get("inval")
+            if side is None or (inv and ((side == "PE" and px > inv) or (side == "CE" and px < inv))):
+                continue
+            c = self.watched(sym, side, px)
+            if c is None:
+                continue
+            q = self.c.quotes([c["key"]]).get(c["key"]) or {}
+            opx, ask = float(q.get("last_price") or 0), best_price(q, "sell")
+            if opx <= 0:
+                continue
+            old = self.b30.get(c["key"])
+            if old is None or (old and int(now.timestamp() // 60) - old[-1][0] > 1):
+                self.seed_premium(c["key"], now)
+            self.add_tick(c["key"], now, opx)
+            bid = best_price(q, "buy")
+            if ask < cfg.min_premium or bid <= 0 or (ask - bid) / ask * 100 > self.o.max_spread_pct:
+                continue
+            vix = float((self.c.quotes([self.ins["vix"]]).get(self.ins["vix"]) or {}).get("last_price") or 0)
+            if not (cfg.vix_min <= vix <= cfg.vix_max):
+                continue
+            for name, lo, hi, tp, sl in variants:
+                if (name, sym) in self.vopen or self.vwait.get((name, sym), now) > now:
+                    continue
+                if not self.box_low_signal(c["key"], opx, lo, hi)[0]:
+                    continue
+                entry = tick(ask)
+                lots = int(min(cfg.capital * cfg.variant_risk_pct / 100 // (entry * sl / 100 * c["lot"]),
+                               cfg.capital * cfg.alloc_pct / 100 // (entry * c["lot"])))
+                if lots < 1:
+                    continue
+                self.vopen[(name, sym)] = {"key": c["key"], "entry": entry, "bid": bid, "qty": lots * c["lot"],
+                                           "ts": now, "tp": tp, "sl": sl, "side": side, "strike": c["strike"],
+                                           "expiry_day": c["expiry"] == self.day}
+                self.log(f"Variant {name} [{lo:g}-{hi:g}%] ENTRY {sym} {c['strike']:g} {side} @ {entry}", now)
+
+    def close_variant(self, now: datetime, k: tuple, why: str):
+        t, (name, sym) = self.vopen.pop(k), k
+        net = (t["bid"] - t["entry"]) * t["qty"] - charges(self.cfg, t["entry"] * t["qty"], t["bid"] * t["qty"])
+        self.vdone.setdefault(k, []).append(net)
+        self.vwait[k] = now + BAR * max(1, self.cfg.cooldown_bars)     # no instant re-entry on the same box
+        self.log(f"Variant {name} EXIT {sym} {t['strike']:g} {t['side']} @ {t['bid']} ({why}) net {net:+,.0f}",
+                 now, meta={"type": "variant", "variant": name, "sym": sym, "expiry_day": t["expiry_day"],
+                            "tp": t["tp"], "sl": t["sl"], "net": round(net, 2), "reason": why,
+                            "entry_ts": t["ts"].isoformat()})
 
     # ---- AI reads the index candles
     AI_SYSTEM = (
@@ -1128,10 +1223,14 @@ class LiveEngine:
                       f"{lo:.2f}-{hi:.2f} ({zt}, {touches} bounces), price in the cheapest zone"), box
 
     # ---- "box_low" mode: premium goes flat, dips to the low of the box, buy as it lifts
-    def box_low_signal(self, key: str, px: float):
+    def box_low_signal(self, key: str, px: float, min_pct: float | None = None, max_pct: float | None = None):
         """Returns (fire, note, box). All prices here are option premium."""
         cfg, bars = self.cfg, self.b30.get(key, [])
         n = cfg.low_box_bars
+        min_pct = cfg.low_box_min_range_pct if min_pct is None else min_pct
+        max_pct = cfg.low_box_max_range_pct if max_pct is None else max_pct
+        if not bars:
+            return False, "No premium candles yet", None
         run = [bars[-1]]                                    # only an unbroken run of bars counts
         for b in reversed(bars[:-1]):
             if b[0] != run[0][0] - 1:
@@ -1143,9 +1242,9 @@ class LiveEngine:
         hi, lo = max(b[2] for b in w), min(b[3] for b in w)
         rng = hi - lo
         rng_pct = rng / lo * 100
-        if not (cfg.low_box_min_range_pct <= rng_pct <= cfg.low_box_max_range_pct):
-            return False, (f"Last {n} min premium range is {rng_pct:.1f}%, outside {cfg.low_box_min_range_pct:g}-"
-                           f"{cfg.low_box_max_range_pct:g}%: not a consolidation"), None
+        if not (min_pct <= rng_pct <= max_pct):
+            return False, (f"Last {n} min premium range is {rng_pct:.1f}%, outside {min_pct:g}-"
+                           f"{max_pct:g}%: not a consolidation"), None
         box = {"hi": round(hi, 2), "lo": round(lo, 2), "range_pct": round(rng_pct, 2)}
         if abs(w[-1][4] - w[0][1]) > cfg.box_drift_max * rng:
             return False, "Premium is still sliding, not a flat box", box
@@ -1541,6 +1640,9 @@ class LiveEngine:
             lines.append(f"all trades: wins {(t.net_pnl > 0).sum()} / losses {(t.net_pnl <= 0).sum()} | "
                          f"charges {t.charges.sum():,.2f}")
             lines.append("exits: " + ", ".join(f"{k}={v}" for k, v in t.exit_reason.value_counts().items()))
+        for (name, sym), nets in sorted(self.vdone.items()):
+            lines.append(f"variant {name} {sym}: {len(nets)} trade(s), {sum(n > 0 for n in nets)} won, "
+                         f"net {sum(nets):+,.0f}, per trade {sum(nets) / len(nets):+,.0f}")
         for (tp, sl), nets in sorted(self.test_done.items()):
             lines.append(f"test target {tp:g}% / stop {sl:g}%: {len(nets)} trade(s), {sum(n > 0 for n in nets)} won, "
                          f"net {sum(nets):+,.0f}")
@@ -1614,6 +1716,7 @@ def run(engine: LiveEngine, opts: LiveOpts):
             try:
                 engine.on_poll(now)
                 engine.poll_tests(now)
+                engine.poll_variants(now)
                 if now >= next_scan:
                     next_scan += BAR
                     engine.on_bar_close(now)
@@ -1643,6 +1746,7 @@ def run(engine: LiveEngine, opts: LiveOpts):
         if status == "crashed":
             engine.log("Run ended with an error - see the GitHub Actions log.", now_ist(), kind="error")
         engine.poll_tests(now_ist(), reason="RUN_END")
+        engine.poll_variants(now_ist(), reason="RUN_END")
         engine.report(now_ist())
         engine.finished = True
         engine.push_status(now_ist(), force=True)
