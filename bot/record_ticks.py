@@ -18,8 +18,35 @@ class DbTicks:
         self.store, self.path, self.pos, self.day = store, path, 0, now.date()
         self.info: dict = {}        # key -> (symbol, side, strike, expiry)
         self.buf: dict = {}         # (key, "HH:MM") -> ticks
+        self.filled: set = set()    # keys whose earlier candles are saved
         # the minute a run starts in is incomplete; the earlier run has already saved it
         self.skip = f"{now:%H:%M}" if now.time() > dtime(9, 16) else ""
+
+    def backfill(self, client):
+        """1-minute candles of the previous trading day, and of today so far, for every new tradable strike."""
+        for key in [k for k in self.info if k not in self.filled]:
+            symbol, side, strike, expiry = self.info[key]
+            try:
+                old = client.history(key, 1, self.day - timedelta(days=1), self.day - timedelta(days=10))
+                if not old.empty:
+                    old = old[old.index.date == old.index[-1].date()]          # last trading day only
+                now = client.intraday(key, 1)
+                now = now[now.index < m.now_ist().replace(second=0, microsecond=0, tzinfo=None)]
+            except Exception as e:
+                print("earlier candles failed:", key, e, flush=True)
+                continue
+            rows = []
+            for df in (old, now):
+                total = 0                                       # volume is the running total of the day
+                for ts, r in df.iterrows():
+                    total += int(r["volume"])
+                    rows.append({"trade_date": ts.date().isoformat(), "key": key, "minute": ts.tz_localize(m.IST).isoformat(),
+                                 "symbol": symbol, "side": side, "strike": strike,
+                                 "expiry": expiry.isoformat() if expiry else None, "ticks": None,
+                                 "open": float(r["open"]), "high": float(r["high"]), "low": float(r["low"]),
+                                 "close": float(r["close"]), "volume": total})
+            if not rows or self.store.insert("option_ticks", rows, on_conflict="key,minute"):   # never overwrites
+                self.filled.add(key)
 
     def flush(self, feed, final: bool = False):
         if feed.ticks:
@@ -105,6 +132,7 @@ def main():
         feed.want(list(keys))
         if db and int(time.time()) % 30 == 0:
             db.flush(feed)
+            db.backfill(client)
         time.sleep(1)
     if db:
         db.flush(feed, final=True)
