@@ -1,11 +1,53 @@
 """Record live ticks (LTP, bid, ask) for Nifty, Sensex, VIX and options around the money. Never trades."""
 import csv, os, time
-from datetime import time as dtime
+from datetime import datetime, timedelta, time as dtime
 
 import options_live as m
 
 STRIKES = 10            # strikes on each side of the money
 SPLIT, CLOSE = dtime(12, 30), dtime(15, 31)      # two runs a day: GitHub kills a job after 6 hours
+
+
+class DbTicks:
+    """Copies the ticks of the tradable strikes (ATM to 2 OTM, today's index) from the tick file to Supabase."""
+
+    def __init__(self, store, path: str, now):
+        self.store, self.path, self.pos, self.day = store, path, 0, now.date()
+        self.info: dict = {}        # key -> (symbol, side, strike, expiry)
+        self.buf: dict = {}         # (key, "HH:MM") -> ticks
+        # the minute a run starts in is incomplete; the earlier run has already saved it
+        self.skip = f"{now:%H:%M}" if now.time() > dtime(9, 16) else ""
+
+    def flush(self, feed, final: bool = False):
+        if feed.ticks:
+            with feed.lock:
+                feed.ticks.flush()
+        if not os.path.exists(self.path):
+            return
+        with open(self.path) as f:
+            f.seek(self.pos)
+            while (line := f.readline()).endswith("\n"):
+                self.pos = f.tell()
+                at, key, *values = line.strip().split(",")
+                if key in self.info and at[:5] != self.skip:
+                    ltp, bid, ask, volume = map(float, values)
+                    self.buf.setdefault((key, at[:5]), []).append([float(at[6:]), ltp, bid, ask, int(volume)])
+        current = f"{m.now_ist():%H:%M}"
+        done = [k for k in self.buf if final or k[1] < current]
+        if not done:
+            return
+        rows = []
+        for key, minute in done:
+            symbol, side, strike, expiry = self.info[key]
+            start = datetime.combine(self.day, datetime.strptime(minute, "%H:%M").time(), m.IST)
+            rows.append({"trade_date": self.day.isoformat(), "key": key, "minute": start.isoformat(),
+                         "symbol": symbol, "side": side, "strike": strike,
+                         "expiry": expiry.isoformat() if expiry else None, "ticks": self.buf[(key, minute)]})
+        saved = self.store._req("POST", "option_ticks", {"on_conflict": "key,minute"}, rows,
+                                "resolution=merge-duplicates,return=minimal")
+        if saved is not None:                                 # on failure keep them and try again
+            for k in done:
+                del self.buf[k]
 
 
 def main():
@@ -23,6 +65,9 @@ def main():
     seen: set = set()
     names = csv.writer(open(f"keys_{stamp}.csv", "w", newline=""))
     names.writerow(["key", "symbol", "side", "strike", "expiry", "lot"])
+    url, key_ = os.environ.get("SUPABASE_URL"), os.environ.get("SUPABASE_SERVICE_KEY")
+    db = DbTicks(m.Store(url, key_), f"ticks_{stamp}.csv", now) if url and key_ else None
+    today = m.DAY_SYMBOLS.get(now.weekday(), [])
     started, checked = time.time(), 0.0
     while (time.time() - started < test_sec) if test_sec else (m.now_ist().time() < end):
         if time.time() - checked >= 60:                       # add strikes as the index moves
@@ -35,6 +80,15 @@ def main():
                         chain = ins["opts"][sym][side]
                         expiry = min(c["expiry"] for c in chain if c["expiry"] >= now.date())
                         near = sorted((c for c in chain if c["expiry"] == expiry), key=lambda c: abs(c["strike"] - spot))
+                        if db and sym in today:
+                            db.info.setdefault(key, (sym, None, None, None))
+                            chain_now = sorted((c for c in chain if c["expiry"] == expiry), key=lambda c: c["strike"])
+                            atm = min(range(len(chain_now)), key=lambda i: abs(chain_now[i]["strike"] - spot))
+                            for k in range(3):                # ATM, 1 OTM, 2 OTM: what the bot buys
+                                i = atm + k if side == "CE" else atm - k
+                                if 0 <= i < len(chain_now):
+                                    c = chain_now[i]
+                                    db.info[c["key"]] = (sym, side, c["strike"], c["expiry"])
                         for c in near[:2 * STRIKES + 1]:
                             keys.add(c["key"])
                             if c["key"] not in seen:
@@ -43,7 +97,11 @@ def main():
             except Exception as e:                            # keep recording if one refresh fails
                 print("strike refresh failed:", e, flush=True)
         feed.want(list(keys))
+        if db and int(time.time()) % 30 == 0:
+            db.flush(feed)
         time.sleep(1)
+    if db:
+        db.flush(feed, final=True)
     feed.close(final=True)
     with open(f"ticks_{stamp}.csv") as f:
         print(f"keys: {len(keys)} | ticks: {sum(1 for _ in f)} | feed error: {feed.error or 'none'}")
