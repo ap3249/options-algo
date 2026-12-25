@@ -8,17 +8,19 @@ STRIKES = 10            # strikes on each side of the money
 CLOSE = dtime(15, 31)   # start at 09:50 or later: GitHub kills a job after 6 hours
 
 
-TICKS_FROM, TICKS_TO = "10:15", "15:15"      # trading time: keep every tick; outside it only the candle
+TICKS_FROM, TICKS_TO = "09:50", "15:15"      # keep every tick; outside this window only the candle
+DB_STRIKES = 3          # strikes on each side of ATM: 14 options + the index
 
 
 class DbTicks:
-    """Copies the tradable strikes (ATM to 2 OTM, today's index) from the tick file to Supabase."""
+    """Copies the strikes around ATM (today's index) from the tick file to Supabase."""
 
     def __init__(self, store, path: str, now):
         self.store, self.path, self.pos, self.day = store, path, 0, now.date()
         self.info: dict = {}        # key -> (symbol, side, strike, expiry)
         self.buf: dict = {}         # (key, "HH:MM") -> ticks
         self.filled: set = set()    # keys whose earlier candles are saved
+        self.copied: set = set()    # keys whose ticks are read up to self.pos
         # the minute a run starts in is incomplete, so it is not saved from ticks
         self.skip = f"{now:%H:%M}" if now.time() > dtime(9, 16) else ""
 
@@ -48,6 +50,12 @@ class DbTicks:
             if not rows or self.store.insert("option_ticks", rows, on_conflict="key,minute"):   # never overwrites
                 self.filled.add(key)
 
+    def add(self, line: str, wanted):
+        at, key, *values = line.strip().split(",")
+        if key in wanted and at[:5] != self.skip:
+            ltp, bid, ask, volume = map(float, values)
+            self.buf.setdefault((key, at[:5]), []).append([float(at[6:]), ltp, bid, ask, int(volume)])
+
     def flush(self, feed, final: bool = False):
         if feed.ticks:
             with feed.lock:
@@ -55,13 +63,15 @@ class DbTicks:
         if not os.path.exists(self.path):
             return
         with open(self.path) as f:
+            new = set(self.info) - self.copied
+            if new and self.pos:            # a strike that just came into range: take its ticks since the start
+                while f.tell() < self.pos:
+                    self.add(f.readline(), new)
+            self.copied |= new
             f.seek(self.pos)
             while (line := f.readline()).endswith("\n"):
                 self.pos = f.tell()
-                at, key, *values = line.strip().split(",")
-                if key in self.info and at[:5] != self.skip:
-                    ltp, bid, ask, volume = map(float, values)
-                    self.buf.setdefault((key, at[:5]), []).append([float(at[6:]), ltp, bid, ask, int(volume)])
+                self.add(line, self.info)
         current = f"{m.now_ist():%H:%M}"
         done = [k for k in self.buf if final or k[1] < current]
         if not done:
@@ -116,8 +126,7 @@ def main():
                             db.info.setdefault(key, (sym, None, None, None))
                             chain_now = sorted((c for c in chain if c["expiry"] == expiry), key=lambda c: c["strike"])
                             atm = min(range(len(chain_now)), key=lambda i: abs(chain_now[i]["strike"] - spot))
-                            for k in range(3):                # ATM, 1 OTM, 2 OTM: what the bot buys
-                                i = atm + k if side == "CE" else atm - k
+                            for i in range(atm - DB_STRIKES, atm + DB_STRIKES + 1):
                                 if 0 <= i < len(chain_now):
                                     c = chain_now[i]
                                     db.info[c["key"]] = (sym, side, c["strike"], c["expiry"])
