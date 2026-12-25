@@ -145,10 +145,16 @@ def use_ai():
 
     def call(url, timeout=40, json=None, headers=None):
         try:
-            return ask(url, 120, json, headers)
-        except Exception as e:
-            ai_log["errors"].append(f"{type(e).__name__}: {str(e)[:200]}")
-            raise
+            for n in range(6):                            # Gemini is often slow or times out
+                try:
+                    return ask(url, 180, json, headers)
+                except Exception as e:
+                    ai_log["errors"].append(f"{type(e).__name__}: {str(e)[:100]}")
+                    if n == 5:
+                        raise
+                    real_time.sleep(20)
+        finally:
+            pass
 
     def ask(url, timeout, json, headers):
         system, user = (x["content"] for x in json["messages"])
