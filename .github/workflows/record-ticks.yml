@@ -1,11 +1,6 @@
 name: record-ticks
 on:
-  workflow_dispatch:
-  schedule:                       # IST 09:05 and 12:25, Monday to Friday
-    - cron: "35 3 * * 1-5"
-    - cron: "55 6 * * 1-5"
-  push:
-    branches: [tick-recorder]     # 40 second smoke test
+  workflow_dispatch:     # started by cron-job.org at 09:10 and 12:25 IST
 jobs:
   record:
     runs-on: ubuntu-latest
@@ -19,7 +14,6 @@ jobs:
       - working-directory: bot
         env:
           UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
-          TEST_SECONDS: ${{ github.event_name == 'push' && '40' || '0' }}
           PYTHONUNBUFFERED: "1"
         run: python record_ticks.py
       - if: always()
