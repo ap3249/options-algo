@@ -400,7 +400,7 @@ class PriceFeed:
             if self.ticks and (old is None or old["last_price"] != ltp or old["depth"] != self.data[key]["depth"]):
                 with self.lock:
                     if self.ticks:
-                        self.ticks.write(f"{now_ist():%H:%M:%S.%f},{key},{ltp},{bid},{ask}\n")
+                        self.ticks.write(f"{now_ist():%H:%M:%S.%f},{key},{ltp},{bid},{ask},{self.data[key]['volume']:.0f}\n")
 
     def close(self, final: bool = False):
         ws, self.ws, self.is_open = self.ws, None, False
