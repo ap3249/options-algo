@@ -1,5 +1,6 @@
 #!/bin/bash
 # Download recorded tick files from GitHub to this Mac, then delete them from GitHub.
+# Result: one CSV per day in ~/ticks, one tick per line.
 #   bash sync_ticks.sh            sync now
 #   bash sync_ticks.sh --install  also sync at every login and every 30 minutes
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
@@ -30,13 +31,39 @@ fi
 
 ids=$(gh api --paginate "repos/$REPO/actions/artifacts?per_page=100" \
       -q '.artifacts[] | select(.expired == false and (.name | startswith("ticks-"))) | .id') || exit 1
+HEADER="date,time,symbol,side,strike,expiry,ltp,bid,ask,volume,key"
+
+# append every run in folder $1 to the file of its day
+append_days() {
+    local f stamp day keys out
+    for f in "$1"/ticks_*.csv; do
+        [ -e "$f" ] || continue
+        stamp="${f##*/ticks_}"; stamp="${stamp%.csv}"; day="${stamp%%_*}"
+        keys="$1/keys_$stamp.csv"; [ -e "$keys" ] || keys=/dev/null
+        out="$DEST/ticks_$day.csv"
+        # build a new copy first, so a failure never leaves a half written day file
+        { if [ -e "$out" ]; then cat "$out"; else echo "$HEADER"; fi
+          awk -F, -v OFS=, -v day="$day" '
+              { sub(/\r$/, "") }
+              FILENAME == ARGV[1] { info[$1] = $2 OFS $3 OFS $4 OFS $5; next }
+              NF >= 6 { print day, $1, ($2 in info ? info[$2] : $2 ",,,"), $3, $4, $5, $6, $2 }
+          ' "$keys" "$f"
+        } > "$out.tmp" && mv "$out.tmp" "$out" || return 1
+    done
+}
+
+done_list="$DEST/.imported"      # artifacts already added, so a retry never adds them twice
+touch "$done_list"
 for id in $ids; do
     zip="$DEST/.download-$id.zip"
     # delete from GitHub only after the download is complete and extracted
-    if gh api "repos/$REPO/actions/artifacts/$id/zip" > "$zip" && unzip -tq "$zip" >/dev/null && unzip -oq "$zip" -d "$DEST"; then
+    tmp="$DEST/.tmp-$id"
+    if grep -qx "$id" "$done_list" || {
+           gh api "repos/$REPO/actions/artifacts/$id/zip" > "$zip" && unzip -tq "$zip" >/dev/null &&
+           unzip -oq "$zip" -d "$tmp" && append_days "$tmp" && echo "$id" >> "$done_list"; }; then
         gh api -X DELETE "repos/$REPO/actions/artifacts/$id" && echo "$(date '+%F %T') saved and removed artifact $id"
     else
         echo "$(date '+%F %T') failed, kept on GitHub: artifact $id"
     fi
-    rm -f "$zip"
+    rm -rf "$zip" "$tmp"
 done
