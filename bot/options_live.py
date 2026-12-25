@@ -152,7 +152,8 @@ class Config:
     trend_recheck_min: int = 30         # read the trend again this often (0 = once at entry_start, then locked)
     range_edge: float = 0.30            # SIDEWAYS: trade only in the top / bottom 30% of the range
     range_min_pct: float = 0.15         # SIDEWAYS: range narrower than this (% of the index) is not traded
-    ai_model: str = "llama-3.3-70b-versatile"   # a Groq model name; use a Claude model name with "anthropic"
+    ai_model: str = "openai/gpt-oss-120b"       # used with "anthropic" or "groq"; set a Claude model name for "anthropic"
+    groq_model: str = "openai/gpt-oss-120b"     # also the fallback when Gemini fails
     think_every_sec: int = 10           # how often the "what I am thinking" line is written to the activity log
     pullback_min_pct: float = 0.10      # bounce (down day) / dip (up day) needed before an entry
     turn_pct: float = 0.03              # ...and this much move back in the trend direction
@@ -1054,8 +1055,13 @@ class LiveEngine:
     def ask_ai(self, provider: str, key: str, user: str, out: dict):
         """Runs in a background thread, so an open position is still watched. Fills out["ai"] or out["error"]."""
         cfg = self.cfg
-        models = [cfg.gemini_model, cfg.gemini_model, "gemini-3.5-flash-lite"] if provider == "gemini" else [cfg.ai_model] * 2
-        for n, model in enumerate(models):
+        models = ([cfg.gemini_model, cfg.gemini_model, "gemini-3.5-flash-lite"] if provider == "gemini"
+                  else [cfg.groq_model if provider == "groq" else cfg.ai_model] * 2)
+        tries = [(provider, mdl, key) for mdl in models]
+        backup = os.environ.get("GROQ_API_KEY")
+        if backup and provider != "groq":
+            tries.append(("groq", cfg.groq_model, backup))
+        for n, (provider, model, key) in enumerate(tries):
             try:
                 if provider == "gemini":
                     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -1065,7 +1071,7 @@ class LiveEngine:
                             "generationConfig": {"responseMimeType": "application/json"}}
                 elif provider == "groq":                    # OpenAI-compatible chat API
                     url, headers = "https://api.groq.com/openai/v1/chat/completions", {"Authorization": f"Bearer {key}"}
-                    body = {"model": model, "max_tokens": 700, "temperature": 0.2,
+                    body = {"model": model, "max_tokens": 2000, "temperature": 0.2, "reasoning_effort": "low",
                             "response_format": {"type": "json_object"},
                             "messages": [{"role": "system", "content": self.AI_SYSTEM}, {"role": "user", "content": user}]}
                 else:
@@ -1093,7 +1099,7 @@ class LiveEngine:
                 return
             except Exception as e:
                 out["error"] = f"{type(e).__name__}: {str(e)[:120]}"
-                if n + 1 < len(models):
+                if n + 1 < len(tries):
                     time.sleep(3)
 
     # ---- trend: read at entry_start, then again every trend_recheck_min
