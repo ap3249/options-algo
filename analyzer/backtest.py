@@ -114,13 +114,13 @@ def run_day(day, sym, expiries, cfg, opts, out_dir):
     t = at(dtime(9, 16))
     while t <= at(dtime(15, 16)):
         clock.now = t
-        eng.on_poll(t); eng.poll_tests(t); getattr(eng, "poll_variants", lambda *a: None)(t)
+        eng.on_poll(t); getattr(eng, "poll_tests", lambda *a: None)(t); getattr(eng, "poll_variants", lambda *a: None)(t)
         if t.minute % 5 == 0 and t.second == 9:
             eng.on_bar_close(t)
         eng.on_tick(t)
         eng.flush()
         t = max(clock.now, t) + timedelta(seconds=60 / STEPS)
-    eng.poll_tests(clock.now, "RUN_END"); getattr(eng, "poll_variants", lambda *a: None)(clock.now, "RUN_END")
+    getattr(eng, "poll_tests", lambda *a: None)(clock.now, "RUN_END"); getattr(eng, "poll_variants", lambda *a: None)(clock.now, "RUN_END")
     return eng
 
 
@@ -163,7 +163,7 @@ def replay_all(days, expiries, cfg, opts, applied, live_trend_mode):
                 failed.append(f"{day} {sym}: {type(ex).__name__}: {str(ex)[:150]}")
                 continue
             trades += [dict(t, day=day, sym=sym) for t in e.trades]
-            for k, v in e.test_done.items():
+            for k, v in getattr(e, "test_done", {}).items():
                 tests.setdefault(k, []).extend(v)
             for k, v in getattr(e, "vdone", {}).items():
                 variants.setdefault(k, []).extend(v)
