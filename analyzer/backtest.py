@@ -81,7 +81,10 @@ class Replay:
 
 
 class Engine(m.LiveEngine):
-    def log(self, *a, **k): pass
+    def log(self, msg, *a, **k):
+        if k.get("kind") == "ai":                        # the AI reading or why it failed
+            ai_log["errors"].append(msg[:300])
+            print("AI-LOG", msg[:120], flush=True)
 
     def wait_for_uptick(self, sym, key):
         ref = self.c.quotes([key])[key]["last_price"]
@@ -141,6 +144,13 @@ def use_ai():
         def json(self): return {"choices": [{"message": {"content": self.text_}}]}
 
     def call(url, timeout=40, json=None, headers=None):
+        try:
+            return ask(url, 120, json, headers)
+        except Exception as e:
+            ai_log["errors"].append(f"{type(e).__name__}: {str(e)[:200]}")
+            raise
+
+    def ask(url, timeout, json, headers):
         system, user = (x["content"] for x in json["messages"])
         if user not in ai_cache:
             error = ""
