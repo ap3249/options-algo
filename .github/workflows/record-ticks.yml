@@ -1,0 +1,33 @@
+name: record-ticks
+on:
+  workflow_dispatch:
+  schedule:                       # IST 09:05 and 12:25, Monday to Friday
+    - cron: "35 3 * * 1-5"
+    - cron: "55 6 * * 1-5"
+  push:
+    branches: [tick-recorder]     # 40 second smoke test
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r bot/requirements.txt
+      - working-directory: bot
+        env:
+          UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
+          TEST_SECONDS: ${{ github.event_name == 'push' && '40' || '0' }}
+          PYTHONUNBUFFERED: "1"
+        run: python record_ticks.py
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ticks-${{ github.run_id }}
+          path: |
+            bot/ticks_*.csv
+            bot/keys_*.csv
+          if-no-files-found: ignore
+          retention-days: 90
