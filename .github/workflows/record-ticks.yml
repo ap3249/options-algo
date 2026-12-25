@@ -1,6 +1,7 @@
 name: record-ticks
 on:
   workflow_dispatch:     # started by cron-job.org at 09:50 IST
+# Add SUPABASE_URL and SUPABASE_SERVICE_KEY to env to also copy ticks into the option_ticks table.
 jobs:
   record:
     runs-on: ubuntu-latest
@@ -14,8 +15,6 @@ jobs:
       - working-directory: bot
         env:
           UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           PYTHONUNBUFFERED: "1"
         run: python record_ticks.py
       - if: always()
