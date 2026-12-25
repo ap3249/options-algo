@@ -1,5 +1,5 @@
 """Replay the live engine on past 1-minute candles (needs Upstox Plus). Places no orders, writes nothing to Supabase."""
-import os, sys, time as real_time, traceback
+import json, os, sys, time as real_time, traceback
 from datetime import date, datetime, timedelta, time as dtime
 from urllib.parse import quote
 import pandas as pd
@@ -114,13 +114,13 @@ def run_day(day, sym, expiries, cfg, opts, out_dir):
     t = at(dtime(9, 16))
     while t <= at(dtime(15, 16)):
         clock.now = t
-        eng.on_poll(t); eng.poll_tests(t); eng.poll_variants(t)
+        eng.on_poll(t); eng.poll_tests(t); getattr(eng, "poll_variants", lambda *a: None)(t)
         if t.minute % 5 == 0 and t.second == 9:
             eng.on_bar_close(t)
         eng.on_tick(t)
         eng.flush()
         t = max(clock.now, t) + timedelta(seconds=60 / STEPS)
-    eng.poll_tests(clock.now, "RUN_END"); eng.poll_variants(clock.now, "RUN_END")
+    eng.poll_tests(clock.now, "RUN_END"); getattr(eng, "poll_variants", lambda *a: None)(clock.now, "RUN_END")
     return eng
 
 
@@ -131,11 +131,11 @@ def line(name, nets):
 
 def main():
     m.time, m.now_ist = clock, lambda: clock.now
-    url, key = os.environ.get("SUPABASE_URL"), os.environ.get("SUPABASE_SERVICE_KEY")
-    settings = m.Store(url, key).get_settings() if url and key else {}
-    cfg, opts, applied = m.apply_settings(m.Config(), m.LiveOpts(), settings)
-    live_trend_mode = cfg.trend_mode
-    cfg = m.replace(cfg, trend_mode="rules")
+    with open(os.path.join(os.path.dirname(__file__), "params23.json")) as f:    # settings of the 23 Dec run
+        p = json.load(f)
+    p["entry_start"], p["entry_end"] = dtime.fromisoformat(p["entry_start"]), dtime.fromisoformat(p["entry_end"])
+    cfg, opts, applied = m.replace(m.Config(), trend_mode="rules", **p), m.LiveOpts(), {}
+    live_trend_mode = "ai"
     os.makedirs("out", exist_ok=True)
 
     today = datetime.now(m.IST).date()
@@ -165,7 +165,7 @@ def replay_all(days, expiries, cfg, opts, applied, live_trend_mode):
             trades += [dict(t, day=day, sym=sym) for t in e.trades]
             for k, v in e.test_done.items():
                 tests.setdefault(k, []).extend(v)
-            for k, v in e.vdone.items():
+            for k, v in getattr(e, "vdone", {}).items():
                 variants.setdefault(k, []).extend(v)
             rows.append(f"{day} {day:%a} {sym}: {len(e.trades)} trades, official {e.realized:+,.0f}, "
                         f"after-limit {e.shadow_realized:+,.0f}")

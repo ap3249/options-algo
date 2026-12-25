@@ -1,7 +1,7 @@
 name: backtest
 on:
   push:
-    branches: [backtest-30d]
+    branches: [backtest-23]
 jobs:
   backtest:
     runs-on: ubuntu-latest
