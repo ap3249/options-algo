@@ -1,6 +1,6 @@
 name: record-ticks
 on:
-  workflow_dispatch:     # started by cron-job.org at 09:10 and 12:25 IST
+  workflow_dispatch:     # started by cron-job.org at 09:50 IST
 jobs:
   record:
     runs-on: ubuntu-latest

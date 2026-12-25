@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, time as dtime
 import options_live as m
 
 STRIKES = 10            # strikes on each side of the money
-SPLIT, CLOSE = dtime(12, 30), dtime(15, 31)      # two runs a day: GitHub kills a job after 6 hours
+CLOSE = dtime(15, 31)   # start at 09:50 or later: GitHub kills a job after 6 hours
 
 
 TICKS_FROM, TICKS_TO = "10:15", "15:15"      # trading time: keep every tick; outside it only the candle
@@ -19,7 +19,7 @@ class DbTicks:
         self.info: dict = {}        # key -> (symbol, side, strike, expiry)
         self.buf: dict = {}         # (key, "HH:MM") -> ticks
         self.filled: set = set()    # keys whose earlier candles are saved
-        # the minute a run starts in is incomplete; the earlier run has already saved it
+        # the minute a run starts in is incomplete, so it is not saved from ticks
         self.skip = f"{now:%H:%M}" if now.time() > dtime(9, 16) else ""
 
     def backfill(self, client):
@@ -89,7 +89,6 @@ def main():
     now = m.now_ist()
     if now.weekday() >= 5 and not test_sec:
         return
-    end = SPLIT if now.time() < dtime(12, 0) else CLOSE
     client = m.UpstoxClient(token)
     ins = m.load_instruments(list(m.LIVE_INDEX))
     stamp = f"{now:%Y-%m-%d_%H%M}"
@@ -102,7 +101,7 @@ def main():
     db = DbTicks(m.Store(url, key_), f"ticks_{stamp}.csv", now) if url and key_ else None
     today = m.DAY_SYMBOLS.get(now.weekday(), [])
     started, checked = time.time(), 0.0
-    while (time.time() - started < test_sec) if test_sec else (m.now_ist().time() < end):
+    while (time.time() - started < test_sec) if test_sec else (m.now_ist().time() < CLOSE):
         if time.time() - checked >= 60:                       # add strikes as the index moves
             checked = time.time()
             try:
