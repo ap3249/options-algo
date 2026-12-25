@@ -1,0 +1,14 @@
+name: test-upstox-plus
+on:
+  push:
+    branches: [test-upstox-plus]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
+        run: |
+          curl -sS -w '\nHTTP %{http_code}\n' -H "Accept: application/json" -H "Authorization: Bearer $TOKEN" \
+            "https://api.upstox.com/v2/expired-instruments/expiries?instrument_key=BSE_INDEX%7CSENSEX"
