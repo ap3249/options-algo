@@ -9,7 +9,7 @@ CLOSE = dtime(15, 31)   # start at 09:50 or later: GitHub kills a job after 6 ho
 
 
 TICKS_FROM, TICKS_TO = "09:50", "15:15"      # keep every tick; outside this window only the candle
-DB_STRIKES = 3          # strikes on each side of ATM: 14 options + the index
+DB_STRIKES = 5          # strikes on each side of ATM: 22 options + the index
 
 
 class DbTicks:
