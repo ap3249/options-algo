@@ -124,6 +124,53 @@ def run_day(day, sym, expiries, cfg, opts, out_dir):
     return eng
 
 
+ai_cache: dict = {}            # prompt -> answer, so both candle orders use the same AI reading
+ai_log = {"ok": 0, "failed": 0, "provider": "", "errors": []}
+
+
+def use_ai():
+    """Answer the 23 Dec AI call (Groq format) with Groq if its key is set, else with Gemini."""
+    post, groq = m.requests.post, os.environ.get("GROQ_API_KEY")
+    gemini = os.environ.get("GEMINI_API_KEY")
+    ai_log["provider"] = "groq openai/gpt-oss-120b" if groq else "gemini-flash-latest"
+    os.environ.setdefault("GROQ_API_KEY", "unused")
+
+    class Answer:
+        def __init__(self, text): self.text_ = text
+        def raise_for_status(self): pass
+        def json(self): return {"choices": [{"message": {"content": self.text_}}]}
+
+    def call(url, timeout=40, json=None, headers=None):
+        system, user = (x["content"] for x in json["messages"])
+        if user not in ai_cache:
+            error = ""
+            for wait in (7, 30, 60):
+                real_time.sleep(wait if error else 7)     # stay under the free-tier rate limit
+                if groq:
+                    body = dict(json, model="openai/gpt-oss-120b", max_tokens=2000, reasoning_effort="low")
+                    r = post(url, timeout=timeout, json=body, headers=headers)
+                else:
+                    r = post("https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent",
+                             timeout=timeout, headers={"x-goog-api-key": gemini},
+                             json={"systemInstruction": {"parts": [{"text": system}]},
+                                   "contents": [{"role": "user", "parts": [{"text": user}]}],
+                                   "generationConfig": {"responseMimeType": "application/json"}})
+                if r.ok:
+                    j = r.json()
+                    ai_cache[user] = (j["choices"][0]["message"]["content"] if groq else
+                                      "".join(x.get("text", "") for x in j["candidates"][0]["content"]["parts"]))
+                    ai_log["ok"] += 1
+                    break
+                error = f"HTTP {r.status_code}: {r.text[:160]}"
+            else:
+                ai_cache[user] = ""                        # the engine then uses the number rules
+                ai_log["failed"] += 1
+                ai_log["errors"].append(error)
+        return Answer(ai_cache[user])
+
+    m.requests.post = call
+
+
 def line(name, nets):
     n = len(nets)
     return f"{name}: {n} trades, {sum(x > 0 for x in nets)} won, net {sum(nets):+,.0f}" if n else f"{name}: no trades"
@@ -134,7 +181,8 @@ def main():
     with open(os.path.join(os.path.dirname(__file__), "params23.json")) as f:    # settings of the 23 Dec run
         p = json.load(f)
     p["entry_start"], p["entry_end"] = dtime.fromisoformat(p["entry_start"]), dtime.fromisoformat(p["entry_end"])
-    cfg, opts, applied = m.replace(m.Config(), trend_mode="rules", **p), m.LiveOpts(), {}
+    cfg, opts, applied = m.replace(m.Config(), trend_mode="ai", ai_provider="groq", **p), m.LiveOpts(), {}
+    use_ai()
     live_trend_mode = "ai"
     os.makedirs("out", exist_ok=True)
 
@@ -149,7 +197,7 @@ def main():
     report = []
     for PESSIMISTIC in (False, True):
         report += replay_all(days, expiries, cfg, opts, applied, live_trend_mode) + [""]
-        open("out/report.txt", "w").write("\n".join(report) + "\n")
+        open("out/report.txt", "w").write("\n".join(report + [f"AI: {ai_log}"]) + "\n")
 
 
 def replay_all(days, expiries, cfg, opts, applied, live_trend_mode):
@@ -175,7 +223,7 @@ def replay_all(days, expiries, cfg, opts, applied, live_trend_mode):
     rep = ["===== " + ("PESSIMISTIC" if PESSIMISTIC else "OPTIMISTIC") + " candle order =====",
            f"Days: {days[0]} to {days[-1]} ({len(rows)} traded)",
            f"mode={cfg.entry_mode} tp={cfg.tp_pct} sl={cfg.sl_pct} capital={cfg.capital:,.0f} "
-           f"min_premium={cfg.min_premium} trend=rules (live: {live_trend_mode}) settings={sorted(applied)}"]
+           f"min_premium={cfg.min_premium} trend={cfg.trend_mode} (live: {live_trend_mode}) settings={sorted(applied)}"]
     if not t.empty:
         for label, g in [("ALL", t)] + [(f"{s}", g) for s, g in t.groupby("sym")] + [(f"{s}", g) for s, g in t.groupby("phase")]:
             rep.append(line(label, list(g.net_pnl)) + f", charges {g.charges.sum():,.0f}")
