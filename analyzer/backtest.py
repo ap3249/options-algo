@@ -1,0 +1,183 @@
+"""Replay the live engine on past 1-minute candles (needs Upstox Plus). Places no orders, writes nothing to Supabase."""
+import os, sys, time as real_time, traceback
+from datetime import date, datetime, timedelta, time as dtime
+from urllib.parse import quote
+import pandas as pd
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "bot"))
+import options_live as m
+
+DAYS = int(os.environ.get("DAYS", "30"))
+STEPS = 20                      # simulated ticks per minute (one every 3 s)
+
+
+class Clock:
+    now = None
+    def time(self): return self.now.timestamp()
+    def sleep(self, s): pass
+
+
+clock = Clock()
+client = m.UpstoxClient(os.environ["UPSTOX_ACCESS_TOKEN"])
+cache: dict = {}
+
+
+def get(path, params=None):
+    real_time.sleep(0.12)
+    return client._get(path, params, tries=6).get("data") or {}
+
+
+def minutes(key, day):
+    """One day of 1-minute candles. Expired option keys look like 'NSE_FO|123|22-12-2026'."""
+    if (key, day) not in cache:
+        k = quote(key, safe="")
+        path = (f"/v2/expired-instruments/historical-candle/{k}/1minute/{day}/{day}" if key.count("|") == 2
+                else f"/v3/historical-candle/{k}/minutes/1/{day}/{day}")
+        cache[(key, day)] = client._candles_to_df(get(path).get("candles", []))
+    return cache[(key, day)]
+
+
+class Replay:
+    feed = None
+
+    def __init__(self, day, half_spread):
+        self.day, self.h = day, half_spread
+
+    def price(self, key):
+        df = minutes(key, self.day)
+        now = clock.now.replace(tzinfo=None)
+        start = now.replace(second=0, microsecond=0)
+        i = df.index.searchsorted(start)
+        if i < len(df) and df.index[i] == start:
+            o, h, l, c = (float(df.iloc[i][x]) for x in ("open", "high", "low", "close"))
+            path = (o, l, h, c) if c >= o else (o, h, l, c)
+            pos = now.second / 60 * STEPS / (STEPS - 1) * 3
+            j = min(int(pos), 2)
+            px = path[j] + (path[j + 1] - path[j]) * min(pos - j, 1.0)
+        elif i:
+            px = float(df["close"].iloc[i - 1])
+        else:
+            return None
+        return m.tick(px), float(df["volume"].iloc[:i].sum())
+
+    def quotes(self, keys):
+        out = {}
+        for k in keys:
+            p = self.price(k)
+            if p:
+                px, vol = p
+                out[k] = {"last_price": px, "volume": vol,
+                          "depth": {"buy": [{"price": m.tick(px * (1 - self.h))}],
+                                    "sell": [{"price": m.tick(px * (1 + self.h))}]}}
+        return out
+
+    def intraday(self, key, interval=5):
+        df = minutes(key, self.day)
+        if interval > 1 and not df.empty:
+            df = df.resample(f"{interval}min").agg(
+                {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}).dropna()
+        return df[df.index + timedelta(minutes=interval) <= clock.now.replace(tzinfo=None)]
+
+
+class Engine(m.LiveEngine):
+    def log(self, *a, **k): pass
+
+    def wait_for_uptick(self, sym, key):
+        ref = self.c.quotes([key])[key]["last_price"]
+        for _ in range(int(self.o.uptick_timeout_sec // (60 / STEPS))):
+            clock.now += timedelta(seconds=60 / STEPS)
+            if self.c.quotes([key])[key]["last_price"] >= ref + self.o.uptick_step - 1e-9:
+                return True
+        return False
+
+
+def instruments(sym, day, expiries):
+    idx = m.LIVE_INDEX[sym]["fallback"]
+    expiry = min(e for e in expiries if e >= day)
+    if ("chain", sym, expiry) not in cache:
+        rows = get("/v2/expired-instruments/option/contract", {"instrument_key": idx, "expiry_date": str(expiry)})
+        chain = {"CE": [], "PE": []}
+        for r in rows:
+            chain[r["instrument_type"]].append({"key": r["instrument_key"], "strike": float(r["strike_price"]),
+                                                "lot": int(r["lot_size"]), "expiry": expiry})
+        cache[("chain", sym, expiry)] = chain
+    return {"spot": {sym: idx}, "vix": m.VIX_FALLBACK, "opts": {sym: cache[("chain", sym, expiry)]}}
+
+
+def run_day(day, sym, expiries, cfg, opts, out_dir):
+    at = lambda t: datetime.combine(day, t, m.IST)
+    clock.now = at(dtime(9, 15))
+    eng = Engine(cfg, opts, Replay(day, cfg.slippage_pct / 100), instruments(sym, day, expiries), [sym], out_dir=out_dir)
+    eng.trades_path = os.path.join(out_dir, f"trades_{day}.csv")
+    eng.init_day(clock.now)
+    t = at(dtime(9, 16))
+    while t <= at(dtime(15, 16)):
+        clock.now = t
+        eng.on_poll(t); eng.poll_tests(t); eng.poll_variants(t)
+        if t.minute % 5 == 0 and t.second == 9:
+            eng.on_bar_close(t)
+        eng.on_tick(t)
+        eng.flush()
+        t = max(clock.now, t) + timedelta(seconds=60 / STEPS)
+    eng.poll_tests(clock.now, "RUN_END"); eng.poll_variants(clock.now, "RUN_END")
+    return eng
+
+
+def line(name, nets):
+    n = len(nets)
+    return f"{name}: {n} trades, {sum(x > 0 for x in nets)} won, net {sum(nets):+,.0f}" if n else f"{name}: no trades"
+
+
+def main():
+    m.time, m.now_ist = clock, lambda: clock.now
+    url, key = os.environ.get("SUPABASE_URL"), os.environ.get("SUPABASE_SERVICE_KEY")
+    settings = m.Store(url, key).get_settings() if url and key else {}
+    cfg, opts, applied = m.apply_settings(m.Config(), m.LiveOpts(), settings)
+    live_trend_mode = cfg.trend_mode
+    cfg = m.replace(cfg, trend_mode="rules")
+    os.makedirs("out", exist_ok=True)
+
+    today = datetime.now(m.IST).date()
+    vix_daily = client.daily(m.VIX_FALLBACK, today - timedelta(days=1), today - timedelta(days=70))
+    days = [d.date() for d in vix_daily.index][-DAYS:]
+    expiries = {s: sorted(date.fromisoformat(x) for x in get("/v2/expired-instruments/expiries",
+                {"instrument_key": m.LIVE_INDEX[s]["fallback"]})) for s in m.LIVE_INDEX}
+
+    trades, tests, variants, rows, failed = [], {}, {}, [], []
+    for day in days:
+        for sym in m.DAY_SYMBOLS.get(day.weekday(), []):
+            try:
+                e = run_day(day, sym, expiries[sym], cfg, opts, "out")
+            except Exception as ex:
+                traceback.print_exc()
+                failed.append(f"{day} {sym}: {type(ex).__name__}: {str(ex)[:150]}")
+                continue
+            trades += [dict(t, day=day, sym=sym) for t in e.trades]
+            for k, v in e.test_done.items():
+                tests.setdefault(k, []).extend(v)
+            for k, v in e.vdone.items():
+                variants.setdefault(k, []).extend(v)
+            rows.append(f"{day} {day:%a} {sym}: {len(e.trades)} trades, official {e.realized:+,.0f}, "
+                        f"after-limit {e.shadow_realized:+,.0f}")
+            print("done", day, sym, flush=True)
+
+    t = pd.DataFrame(trades)
+    rep = [f"Days: {days[0]} to {days[-1]} ({len(rows)} traded)",
+           f"mode={cfg.entry_mode} tp={cfg.tp_pct} sl={cfg.sl_pct} capital={cfg.capital:,.0f} "
+           f"min_premium={cfg.min_premium} trend=rules (live: {live_trend_mode}) settings={sorted(applied)}"]
+    if not t.empty:
+        for label, g in [("ALL", t)] + [(f"{s}", g) for s, g in t.groupby("sym")] + [(f"{s}", g) for s, g in t.groupby("phase")]:
+            rep.append(line(label, list(g.net_pnl)) + f", charges {g.charges.sum():,.0f}")
+        rep.append("exits: " + str(t.exit_reason.value_counts().to_dict()))
+        t.to_csv("out/all_trades.csv", index=False)
+    else:
+        rep.append("No trades")
+    rep += [line(f"test {a:g}/{b:g}", v) for (a, b), v in sorted(tests.items())]
+    rep += [line(f"variant {n} {s}", v) for (n, s), v in sorted(variants.items())]
+    rep += ["", "Per day:"] + rows + ["", "Failed days:"] + failed
+    open("out/report.txt", "w").write("\n".join(rep) + "\n")
+    print("failed days:", len(failed))
+
+
+if __name__ == "__main__":
+    main()

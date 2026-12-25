@@ -1,0 +1,28 @@
+name: backtest
+on:
+  push:
+    branches: [backtest-30d]
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r bot/requirements.txt
+      - env:
+          UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+        run: python analyzer/backtest.py
+      # Public repo: results are encrypted so only the holder of the private key can read them.
+      - run: |
+          tar czf out.tgz out
+          openssl cms -encrypt -binary -aes-256-cbc -in out.tgz -outform DER -out results.enc analyzer/backtest_pub.pem
+      - uses: actions/upload-artifact@v4
+        with:
+          name: results
+          path: results.enc
+          retention-days: 3
