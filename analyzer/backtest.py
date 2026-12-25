@@ -189,6 +189,7 @@ def main():
     today = datetime.now(m.IST).date()
     vix_daily = client.daily(m.VIX_FALLBACK, today - timedelta(days=1), today - timedelta(days=70))
     days = [d.date() for d in vix_daily.index][-DAYS:]
+    days = [d for d in days if d == date(2026, 12, 23)]
     expiries = {s: sorted(date.fromisoformat(x) for x in get("/v2/expired-instruments/expiries",
                 {"instrument_key": m.LIVE_INDEX[s]["fallback"]})) for s in m.LIVE_INDEX}
 
