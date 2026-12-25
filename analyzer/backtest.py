@@ -8,6 +8,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "bot"))
 import options_live as m
 
 DAYS = int(os.environ.get("DAYS", "30"))
+PESSIMISTIC = False             # order of high and low inside a 1-minute candle
 STEPS = 20                      # simulated ticks per minute (one every 3 s)
 
 
@@ -50,7 +51,7 @@ class Replay:
         i = df.index.searchsorted(start)
         if i < len(df) and df.index[i] == start:
             o, h, l, c = (float(df.iloc[i][x]) for x in ("open", "high", "low", "close"))
-            path = (o, l, h, c) if c >= o else (o, h, l, c)
+            path = (o, l, h, c) if (c >= o) != PESSIMISTIC else (o, h, l, c)
             pos = now.second / 60 * STEPS / (STEPS - 1) * 3
             j = min(int(pos), 2)
             px = path[j] + (path[j + 1] - path[j]) * min(pos - j, 1.0)
@@ -143,7 +144,15 @@ def main():
     expiries = {s: sorted(date.fromisoformat(x) for x in get("/v2/expired-instruments/expiries",
                 {"instrument_key": m.LIVE_INDEX[s]["fallback"]})) for s in m.LIVE_INDEX}
 
-    rep_exp = {s: [str(e) for e in v[-4:]] for s, v in expiries.items()}
+    expiries["SENSEX"] = sorted(set(expiries["SENSEX"]) | {date(2026, 12, 24)})   # seen in the list earlier today
+    global PESSIMISTIC
+    report = []
+    for PESSIMISTIC in (False, True):
+        report += replay_all(days, expiries, cfg, opts, applied, live_trend_mode) + [""]
+        open("out/report.txt", "w").write("\n".join(report) + "\n")
+
+
+def replay_all(days, expiries, cfg, opts, applied, live_trend_mode):
     trades, tests, variants, rows, failed = [], {}, {}, [], []
     for day in days:
         for sym in m.DAY_SYMBOLS.get(day.weekday(), []):
@@ -163,22 +172,20 @@ def main():
             print("done", day, sym, flush=True)
 
     t = pd.DataFrame(trades)
-    rep = [f"Days: {days[0]} to {days[-1]} ({len(rows)} traded)",
+    rep = ["===== " + ("PESSIMISTIC" if PESSIMISTIC else "OPTIMISTIC") + " candle order =====",
+           f"Days: {days[0]} to {days[-1]} ({len(rows)} traded)",
            f"mode={cfg.entry_mode} tp={cfg.tp_pct} sl={cfg.sl_pct} capital={cfg.capital:,.0f} "
            f"min_premium={cfg.min_premium} trend=rules (live: {live_trend_mode}) settings={sorted(applied)}"]
     if not t.empty:
         for label, g in [("ALL", t)] + [(f"{s}", g) for s, g in t.groupby("sym")] + [(f"{s}", g) for s, g in t.groupby("phase")]:
             rep.append(line(label, list(g.net_pnl)) + f", charges {g.charges.sum():,.0f}")
         rep.append("exits: " + str(t.exit_reason.value_counts().to_dict()))
-        t.to_csv("out/all_trades.csv", index=False)
+        t.to_csv(f"out/all_trades_{int(PESSIMISTIC)}.csv", index=False)
     else:
         rep.append("No trades")
     rep += [line(f"test {a:g}/{b:g}", v) for (a, b), v in sorted(tests.items())]
     rep += [line(f"variant {n} {s}", v) for (n, s), v in sorted(variants.items())]
-    rep += ["", f"Last expiries: {rep_exp}", "Per day:"] + rows + ["", "Failed days:"] + failed
-    open("out/report.txt", "w").write("\n".join(rep) + "\n")
-    print("failed days:", len(failed))
-
+    return rep + ["Per day:"] + rows + ["Failed days:"] + failed
 
 if __name__ == "__main__":
     main()
