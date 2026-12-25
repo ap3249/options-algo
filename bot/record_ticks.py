@@ -8,8 +8,11 @@ STRIKES = 10            # strikes on each side of the money
 SPLIT, CLOSE = dtime(12, 30), dtime(15, 31)      # two runs a day: GitHub kills a job after 6 hours
 
 
+TICKS_FROM, TICKS_TO = "10:15", "15:15"      # trading time: keep every tick; outside it only the candle
+
+
 class DbTicks:
-    """Copies the ticks of the tradable strikes (ATM to 2 OTM, today's index) from the tick file to Supabase."""
+    """Copies the tradable strikes (ATM to 2 OTM, today's index) from the tick file to Supabase."""
 
     def __init__(self, store, path: str, now):
         self.store, self.path, self.pos, self.day = store, path, 0, now.date()
@@ -40,9 +43,12 @@ class DbTicks:
         for key, minute in done:
             symbol, side, strike, expiry = self.info[key]
             start = datetime.combine(self.day, datetime.strptime(minute, "%H:%M").time(), m.IST)
-            rows.append({"trade_date": self.day.isoformat(), "key": key, "minute": start.isoformat(),
+            ticks = self.buf[(key, minute)]
+            prices = [t[1] for t in ticks]
+            rows.append({"open": prices[0], "high": max(prices), "low": min(prices), "close": prices[-1],
+                         "volume": ticks[-1][4], "trade_date": self.day.isoformat(), "key": key, "minute": start.isoformat(),
                          "symbol": symbol, "side": side, "strike": strike,
-                         "expiry": expiry.isoformat() if expiry else None, "ticks": self.buf[(key, minute)]})
+                         "expiry": expiry.isoformat() if expiry else None, "ticks": ticks if TICKS_FROM <= minute < TICKS_TO else None})
         saved = self.store._req("POST", "option_ticks", {"on_conflict": "key,minute"}, rows,
                                 "resolution=merge-duplicates,return=minimal")
         if saved is not None:                                 # on failure keep them and try again
