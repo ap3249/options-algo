@@ -1,10 +1,12 @@
 """Record live ticks (LTP, bid, ask) for Nifty, Sensex, VIX and options around the money. Never trades."""
-import csv, os, time
+import csv, math, os, time
 from datetime import datetime, timedelta, time as dtime
 
 import options_live as m
 
-STRIKES = 10            # strikes on each side of the money
+STRIKES = 10            # strikes on each side of the money if the average move cannot be read
+MOVE_DAYS = 20          # trading days used for the average daily move
+OTM_EXTRA = 2           # the bot buys up to 2 strikes OTM, so keep that many beyond the move
 CLOSE = dtime(15, 31)   # start at 09:50 or later: GitHub kills a job after 6 hours
 
 
@@ -93,6 +95,21 @@ class DbTicks:
                 del self.buf[k]
 
 
+def strikes_needed(client, key: str, strikes: list, today) -> int:
+    """Strikes on each side that cover the index's average daily high-low range."""
+    try:
+        df = client.daily(key, today - timedelta(days=1), today - timedelta(days=45)).tail(MOVE_DAYS)
+        move = float((df["high"] - df["low"]).mean())
+        levels = sorted(set(strikes))
+        step = min(b - a for a, b in zip(levels, levels[1:]))
+        n = math.ceil(move / step) + OTM_EXTRA
+        print(f"{key}: average daily move {move:.0f}, step {step:g} -> {n} strikes each side", flush=True)
+        return n
+    except Exception as e:
+        print(f"average move failed for {key}, using {STRIKES}:", e, flush=True)
+        return STRIKES
+
+
 def main():
     token = os.environ["UPSTOX_ACCESS_TOKEN"]
     test_sec = int(os.environ.get("TEST_SECONDS", "0"))
@@ -111,6 +128,7 @@ def main():
     db = DbTicks(m.Store(url, key_), f"ticks_{stamp}.csv", now) if url and key_ else None
     today = m.DAY_SYMBOLS.get(now.weekday(), [])
     started, checked = time.time(), 0.0
+    width: dict = {}        # symbol -> strikes on each side
     while (time.time() - started < test_sec) if test_sec else (m.now_ist().time() < CLOSE):
         if time.time() - checked >= 60:                       # add strikes as the index moves
             checked = time.time()
@@ -118,6 +136,8 @@ def main():
                 spots = client.rest_quotes(list(ins["spot"].values()))
                 for sym, key in ins["spot"].items():
                     spot = float(spots[key]["last_price"])
+                    if sym not in width:
+                        width[sym] = strikes_needed(client, key, [c["strike"] for c in ins["opts"][sym]["CE"]], now.date())
                     for side in ("CE", "PE"):
                         chain = ins["opts"][sym][side]
                         expiry = min(c["expiry"] for c in chain if c["expiry"] >= now.date())
@@ -130,7 +150,7 @@ def main():
                                 if 0 <= i < len(chain_now):
                                     c = chain_now[i]
                                     db.info[c["key"]] = (sym, side, c["strike"], c["expiry"])
-                        for c in near[:2 * STRIKES + 1]:
+                        for c in near[:2 * width[sym] + 1]:
                             keys.add(c["key"])
                             if c["key"] not in seen:
                                 seen.add(c["key"])
