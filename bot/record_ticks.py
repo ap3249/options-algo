@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, time as dtime
 
 import options_live as m
 
-STRIKES = 10            # strikes on each side of the money if the daily moves cannot be read
+STRIKES = 30            # minimum strikes on each side of the money; a bigger recent move widens it
 MOVE_DAYS = 60          # trading days searched for the biggest daily move
 OTM_EXTRA = 2           # the bot buys up to 2 strikes OTM, so keep that many beyond the move
 CLOSE = dtime(15, 31)   # start at 09:50 or later: GitHub kills a job after 6 hours
@@ -103,7 +103,7 @@ def strikes_needed(client, key: str, strikes: list, today) -> int:
         move = float((df["high"] - df["low"]).max())
         levels = sorted(set(strikes))
         step = min(b - a for a, b in zip(levels, levels[1:]))
-        n = math.ceil(move / step) + OTM_EXTRA
+        n = max(STRIKES, math.ceil(move / step) + OTM_EXTRA)
         print(f"{key}: biggest daily move {move:.0f}, step {step:g} -> {n} strikes each side", flush=True)
         return n
     except Exception as e:

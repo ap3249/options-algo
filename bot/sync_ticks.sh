@@ -1,6 +1,6 @@
 #!/bin/bash
 # Download recorded tick files from GitHub to this Mac, then delete them from GitHub.
-# Result: one CSV per day in ~/ticks, one tick per line.
+# Result: one gzipped CSV per day in ~/ticks, one tick per line.
 #   bash sync_ticks.sh            sync now
 #   bash sync_ticks.sh --install  also sync at every login and every 30 minutes
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
@@ -36,18 +36,20 @@ HEADER="date,time,symbol,side,strike,expiry,ltp,bid,ask,volume,key"
 # append every run in folder $1 to the file of its day
 append_days() {
     local f stamp day keys out
+    set -o pipefail
     for f in "$1"/ticks_*.csv; do
         [ -e "$f" ] || continue
         stamp="${f##*/ticks_}"; stamp="${stamp%.csv}"; day="${stamp%%_*}"
         keys="$1/keys_$stamp.csv"; [ -e "$keys" ] || keys=/dev/null
-        out="$DEST/ticks_$day.csv"
+        out="$DEST/ticks_$day.csv.gz"
         # build a new copy first, so a failure never leaves a half written day file
-        { if [ -e "$out" ]; then cat "$out"; else echo "$HEADER"; fi
+        # (gzip files can be appended: gzip -dc reads them as one file)
+        { if [ -e "$out" ]; then cat "$out"; else echo "$HEADER" | gzip; fi
           awk -F, -v OFS=, -v day="$day" '
               { sub(/\r$/, "") }
               FILENAME == ARGV[1] { info[$1] = $2 OFS $3 OFS $4 OFS $5; next }
               NF >= 6 { print day, $1, ($2 in info ? info[$2] : $2 ",,,"), $3, $4, $5, $6, $2 }
-          ' "$keys" "$f"
+          ' "$keys" "$f" | gzip
         } > "$out.tmp" && mv "$out.tmp" "$out" || return 1
     done
 }
