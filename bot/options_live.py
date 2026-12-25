@@ -336,6 +336,8 @@ class PriceFeed:
         self.last_msg = self.started = 0.0
         self.error = ""
         self.lock = threading.Lock()
+        self.stops: dict = {}      # key -> (sl, tp) of the open position
+        self.hit: dict = {}        # key -> (bid, time) of the first tick that crossed one of them
         self.ticks = open(ticks_path, "a", encoding="utf-8") if ticks_path else None
 
     @property
@@ -395,6 +397,9 @@ class PriceFeed:
                 continue
             book = (ff.get("marketLevel") or {}).get("bidAskQuote") or [{}]
             bid, ask = float(book[0].get("bidP") or 0), float(book[0].get("askP") or 0)
+            stop = self.stops.get(key)
+            if stop and key not in self.hit and bid > 0 and (bid <= stop[0] or bid >= stop[1]):
+                self.hit[key] = (bid, now_ist())            # checked on every tick, not only when the loop polls
             old = self.data.get(key)
             self.data[key] = {"last_price": float(ltp), "volume": float(ff.get("vtt") or 0),
                               "depth": {"buy": [{"price": bid}], "sell": [{"price": ask}]}}
@@ -826,6 +831,9 @@ class LiveEngine:
     # ---- position handling
     def close_pos(self, now: datetime, exit_fill: float, reason: str):
         p = self.pos
+        if feed := getattr(self.c, "feed", None):
+            feed.stops.pop(p["key"], None)
+            feed.hit.pop(p["key"], None)
         exit_fill = tick(exit_fill)
         gross = (exit_fill - p["entry_fill"]) * p["qty"]
         ch = charges(self.cfg, p["entry_fill"] * p["qty"], exit_fill * p["qty"])
@@ -878,6 +886,11 @@ class LiveEngine:
         """Check the open position against live bid/ask. Called every few seconds."""
         p = self.pos
         if p is None:
+            return
+        feed = getattr(self.c, "feed", None)
+        if feed and (hit := feed.hit.get(p["key"])):
+            bid, at = hit
+            self.close_pos(at, bid, "SL" if bid <= p["sl"] else "TP")
             return
         q = self.c.quotes([p["key"]]).get(p["key"])
         if not q:
@@ -1721,6 +1734,9 @@ class LiveEngine:
                     "lots": nlots, "qty": qty, "entry_fill": entry_fill, "tp": tp, "sl": sl,
                     "entry_time": now, "vix": round(vix, 2), "leg_pct": round(leg, 2), "phase": phase,
                     "zone_strong": bool((self.entry_box or {}).get("strong"))}
+        if feed := getattr(self.c, "feed", None):           # arm the tick-level stop and target
+            feed.hit.pop(c["key"], None)
+            feed.stops[c["key"]] = (sl, tp)
         self.tests += [{"key": c["key"], "entry": entry_fill, "bid": entry_fill, "qty": qty, "ts": now, "tp": tp_, "sl": sl_}
                        for tp_, sl_ in parse_exits(cfg.test_exits)]
         if phase == "official":
