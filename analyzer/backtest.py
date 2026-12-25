@@ -143,6 +143,7 @@ def main():
     expiries = {s: sorted(date.fromisoformat(x) for x in get("/v2/expired-instruments/expiries",
                 {"instrument_key": m.LIVE_INDEX[s]["fallback"]})) for s in m.LIVE_INDEX}
 
+    rep_exp = {s: [str(e) for e in v[-4:]] for s, v in expiries.items()}
     trades, tests, variants, rows, failed = [], {}, {}, [], []
     for day in days:
         for sym in m.DAY_SYMBOLS.get(day.weekday(), []):
@@ -174,7 +175,7 @@ def main():
         rep.append("No trades")
     rep += [line(f"test {a:g}/{b:g}", v) for (a, b), v in sorted(tests.items())]
     rep += [line(f"variant {n} {s}", v) for (n, s), v in sorted(variants.items())]
-    rep += ["", "Per day:"] + rows + ["", "Failed days:"] + failed
+    rep += ["", f"Last expiries: {rep_exp}", "Per day:"] + rows + ["", "Failed days:"] + failed
     open("out/report.txt", "w").write("\n".join(rep) + "\n")
     print("failed days:", len(failed))
 

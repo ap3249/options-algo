@@ -21,8 +21,4 @@ jobs:
       - run: |
           tar czf out.tgz out
           openssl cms -encrypt -binary -aes-256-cbc -in out.tgz -outform DER -out results.enc analyzer/backtest_pub.pem
-      - uses: actions/upload-artifact@v4
-        with:
-          name: results
-          path: results.enc
-          retention-days: 3
+      - run: base64 -w 200 results.enc | sed "s/^/ENC:/"
