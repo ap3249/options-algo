@@ -73,8 +73,7 @@ jobs:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           GITHUB_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           PYTHONUNBUFFERED: "1"
-          STRATEGY: b
-        run: python options_live.py
+        run: python options_live_b.py
 
       - name: Keep the log files
         if: always()
