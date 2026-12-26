@@ -1,0 +1,11 @@
+name: test-win-sync
+on:
+  push:
+    branches: [test-win-sync]
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - shell: powershell
+        run: .\bot\test_win.ps1
