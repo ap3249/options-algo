@@ -111,6 +111,26 @@ def strikes_needed(client, key: str, strikes: list, today) -> int:
         return STRIKES
 
 
+def summary(path: str) -> str:
+    """Totals for the run log: tick count, speed, the longest silence of the whole feed and file size."""
+    ticks, gap, gap_at, last = 0, 0.0, "-", None
+    per_key: dict = {}
+    with open(path) as f:
+        for line in f:
+            at, key = line.split(",", 2)[:2]
+            sec = int(at[:2]) * 3600 + int(at[3:5]) * 60 + float(at[6:])
+            if last is not None and sec - last > gap:
+                gap, gap_at = sec - last, at[:8]
+            first = sec if last is None else first
+            last = sec
+            ticks += 1
+            per_key[key] = per_key.get(key, 0) + 1
+    span = (last - first) if ticks else 0
+    busiest = max(per_key.values()) / span if span else 0
+    return (f"ticks: {ticks} | instruments with ticks: {len(per_key)} | busiest: {busiest:.2f}/s | "
+            f"longest gap: {gap:.1f}s at {gap_at} | file: {os.path.getsize(path) / 1e6:.0f} MB")
+
+
 def main():
     token = os.environ["UPSTOX_ACCESS_TOKEN"]
     test_sec = int(os.environ.get("TEST_SECONDS", "0"))
@@ -166,8 +186,7 @@ def main():
     if db:
         db.flush(feed, final=True)
     feed.close(final=True)
-    with open(f"ticks_{stamp}.csv") as f:
-        print(f"keys: {len(keys)} | ticks: {sum(1 for _ in f)} | feed error: {feed.error or 'none'}")
+    print(f"keys: {len(keys)} | {summary(f'ticks_{stamp}.csv')} | feed error: {feed.error or 'none'}")
 
 
 if __name__ == "__main__":
