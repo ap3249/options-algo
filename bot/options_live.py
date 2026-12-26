@@ -213,6 +213,11 @@ class Config:
     gst_pct: float = 18.0
 
 
+# Second strategy (STRATEGY=b): same entry rules and dashboard settings, these values changed (from the 30-day
+# backtest). It runs on its own with its own trades and daily limits, saved in the *_b tables.
+STRATEGY_B = {"tp_pct": 3.0, "sl_pct": 3.0, "test_exits": "", "variants": ""}
+
+
 def parse_exits(text: str) -> list[tuple[float, float]]:
     """"5/3,7/5" -> [(5.0, 3.0), (7.0, 5.0)] as (target %, stop %). Bad entries are ignored."""
     out = []
@@ -557,7 +562,8 @@ class Store:
     """Tiny Supabase (PostgREST) client. It never raises: a database problem must not stop the bot."""
     enabled = True
 
-    def __init__(self, url: str, key: str):
+    def __init__(self, url: str, key: str, suffix: str = ""):
+        self.suffix = suffix                          # table suffix of a second strategy ("_b")
         self.base = url.rstrip("/") + "/rest/v1"
         self.h = {"apikey": key, "Content-Type": "application/json"}
         if key.count(".") == 2:                       # legacy JWT-style key; new sb_secret_ keys use apikey only
@@ -565,6 +571,8 @@ class Store:
 
     def _req(self, method, table, params=None, body=None, prefer=None):
         headers = dict(self.h)
+        if table != "settings":                       # settings are shared by all strategies
+            table += self.suffix
         if prefer:
             headers["Prefer"] = prefer
         try:
@@ -1926,7 +1934,8 @@ def main():
     if not token:
         sys.exit("Set UPSTOX_ACCESS_TOKEN first (see the notes at the top of this file).")
     url, key = os.environ.get("SUPABASE_URL"), os.environ.get("SUPABASE_SERVICE_KEY")
-    store = Store(url, key) if url and key else NullStore()
+    strategy_b = os.environ.get("STRATEGY", "").strip().lower() == "b"
+    store = Store(url, key, "_b" if strategy_b else "") if url and key else NullStore()
 
     settings = store.get_settings()                          # defaults < dashboard settings < CLI flags
     cfg, opts, applied = apply_settings(Config(), LiveOpts(), settings)
@@ -1939,6 +1948,9 @@ def main():
         opts = replace(opts, max_spread_pct=a.max_spread)
     if a.no_continue:
         cfg = replace(cfg, continue_after_limit=False)
+    if strategy_b:
+        cfg = replace(cfg, **STRATEGY_B)
+        print(f"STRATEGY B: target {cfg.tp_pct:g}% / stop {cfg.sl_pct:g}%, separate *_b tables", flush=True)
     symbols = a.symbols or DAY_SYMBOLS.get(now_ist().weekday())
     if not symbols:
         if not a.check:
