@@ -3,9 +3,22 @@ on:
   push:
     branches: [test-depth-sync]
 jobs:
-  win:
-    runs-on: windows-latest
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - shell: powershell
-        run: ./wintest/run.ps1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r bot/requirements.txt
+      - working-directory: bot
+        env:
+          UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
+          TEST_SECONDS: "40"
+        run: |
+          python record_ticks.py
+          wc -l ticks_*.csv depth_*.csv
+          echo "columns in depth rows:"; awk -F, '{print NF}' depth_*.csv | sort | uniq -c
+          echo "rows with 5 full levels:"; awk -F, '$19>0 && $21>0' depth_*.csv | wc -l
+          ls -l ticks_*.csv depth_*.csv
