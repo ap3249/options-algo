@@ -180,18 +180,15 @@ def run_day(day: str, path: str, strategy_b: bool, out_dir: str, skip: tuple = (
         print(f"{day}: no trading on this weekday")
         return None
     cfg, opts, _ = m.apply_settings(m.Config(), m.LiveOpts(), SETTINGS)
-    base = m.LiveEngine
     if strategy_b:
         import options_live_b as b
-        base = b.EngineB
         cfg = replace(cfg, **b.OVERRIDES)
-        opts = replace(opts, poll_sec=b.STEP_SEC, feed_poll_sec=b.STEP_SEC)
     cfg = replace(cfg, variants="", test_exits="")
     cfg, opts, applied = m.apply_settings(cfg, opts, changes)          # --set wins over everything
     if set(changes) - set(applied):
         sys.exit(f"Unknown or invalid --set: {', '.join(sorted(set(changes) - set(applied)))}")
 
-    class Engine(base):
+    class Engine(m.LiveEngine):
         def pick_contract(self, sym, side, cand):
             now = f"{clock.now():%H:%M}"
             return super().pick_contract(sym, side, [c for c in cand if (now, c["strike"]) not in skip])
@@ -212,8 +209,6 @@ def run_day(day: str, path: str, strategy_b: bool, out_dir: str, skip: tuple = (
     clock = Clock(midnight)
     client = Replay(data, clock, EARLY[day])
     clock.client = client
-    if strategy_b:
-        b.time = clock
     real_time, real_now = m.time, m.now_ist
     m.time, m.now_ist = clock, clock.now
     try:
@@ -236,8 +231,6 @@ def run_day(day: str, path: str, strategy_b: bool, out_dir: str, skip: tuple = (
             clock.sleep(opts.feed_poll_sec)
     finally:
         m.time, m.now_ist = real_time, real_now
-        if strategy_b:
-            b.time = real_time
     return engine.trades
 
 

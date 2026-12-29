@@ -147,6 +147,7 @@
   .ev { grid-template-columns: 64px 1fr; }
   .tag { display: inline-block; font-size: 11px; padding: 0 7px; border-radius: 99px; background: var(--neutral-bg); color: var(--muted); margin-right: 6px; font-weight: 500; }
   .tag.ai { background: var(--gain-bg); color: var(--gain); } .tag.trade { background: var(--warn-bg); color: var(--warn); }
+  .strat { display: inline-flex; gap: 6px; }
   .chips { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
   .chip { border: 1px solid var(--rule); background: var(--surface); padding: 5px 12px; border-radius: 99px; cursor: pointer; font-size: 13px; }
   .chip[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
@@ -202,10 +203,15 @@
         <a href="review.html">Trade review</a>
         <a href="#settings">Settings</a>
       </nav>
+      <span class="strat" role="group" aria-label="Strategy">
+        <button class="chip" type="button" data-s="">Strategy A</button>
+        <button class="chip" type="button" data-s="_b">Strategy B</button>
+      </span>
       <span class="clock" id="clock" title="Indian Standard Time"></span>
       <button class="linkbtn" id="signOut" type="button">Sign out</button>
     </div>
   </header>
+  <div class="wrap"><div class="banner" id="stratNote" hidden>Strategy B: buys only in the lowest 20% of the box. Other settings are shared with A. Days before 30 Dec used a 3% target and 3% stop.</div></div>
   <main><div class="wrap" id="view" aria-live="polite"></div></main>
   <footer><div class="wrap">All figures are simulated with live prices. Fills use the real bid and ask. Charges and taxes are included.</div></footer>
 </div>
@@ -270,6 +276,23 @@
     capital_or_loss_budget_too_small: "Not enough capital for one lot"
   };
   function phaseBadge(p) { return p === "after_limit" ? '<span class="pill warn">After limit</span>' : '<span class="pill">Official</span>'; }
+
+  /* ---------- strategy switch: B writes to the *_b tables ---------- */
+  var STRAT = "";
+  try { STRAT = localStorage.getItem("strategy") === "_b" ? "_b" : ""; } catch (e) {}
+  function tbl(name) { return name + STRAT; }
+  function markStrat() {
+    document.querySelectorAll(".strat .chip").forEach(function (b) { b.setAttribute("aria-pressed", b.dataset.s === STRAT); });
+    $("#stratNote").hidden = STRAT !== "_b";
+  }
+  document.querySelectorAll(".strat .chip").forEach(function (b) {
+    b.addEventListener("click", function () {
+      STRAT = b.dataset.s;
+      try { localStorage.setItem("strategy", STRAT); } catch (e) {}
+      markStrat(); route();
+    });
+  });
+  markStrat();
 
   /* ---------- supabase ---------- */
   var sb = null;
@@ -360,10 +383,10 @@
   function px2(n) { return Number(n).toLocaleString("en-IN", { maximumFractionDigits: 2 }); }
   function loadDay(day) {
     var from = day + "T00:00:00+05:30", to = day + "T23:59:59+05:30", noMeta = false;
-    function evq(cols) { return q(sb.from("events").select(cols).gte("ts", from).lte("ts", to).order("ts", { ascending: true }).limit(3000)); }
-    function sgq(cols) { return q(sb.from("signals").select(cols).eq("trade_date", day).order("ts", { ascending: true }).limit(3000)); }
+    function evq(cols) { return q(sb.from(tbl("events")).select(cols).gte("ts", from).lte("ts", to).order("ts", { ascending: true }).limit(3000)); }
+    function sgq(cols) { return q(sb.from(tbl("signals")).select(cols).eq("trade_date", day).order("ts", { ascending: true }).limit(3000)); }
     return Promise.all([
-      q(sb.from("candles").select("symbol,ts,open,high,low,close").eq("trade_date", day).order("ts", { ascending: true }).limit(1000)),
+      q(sb.from(tbl("candles")).select("symbol,ts,open,high,low,close").eq("trade_date", day).order("ts", { ascending: true }).limit(1000)),
       evq("ts,kind,message,meta").catch(function () { noMeta = true; return evq("ts,kind,message"); }),
       sgq("ts,symbol,kind,side,price,note,meta").catch(function () { noMeta = true; return sgq("ts,symbol,kind,side,price,note"); })
     ]).then(function (r) {
@@ -553,8 +576,8 @@
   function viewToday() {
     var today = istDate();
     return Promise.all([
-      q(sb.from("live_status").select("*").eq("id", 1).maybeSingle()),
-      q(sb.from("trades").select("*").eq("trade_date", today).order("entry_ts", { ascending: true })),
+      q(sb.from(tbl("live_status")).select("*").eq("id", 1).maybeSingle()),
+      q(sb.from(tbl("trades")).select("*").eq("trade_date", today).order("entry_ts", { ascending: true })),
       loadDay(today),
       getCapital()
     ]).then(function (res) {
@@ -602,7 +625,7 @@
 
   /* ---------- HISTORY ---------- */
   function viewHistory() {
-    return Promise.all([q(sb.from("daily_summary").select("*").order("trade_date", { ascending: false }).limit(250)), getCapital()]).then(function (res) {
+    return Promise.all([q(sb.from(tbl("daily_summary")).select("*").order("trade_date", { ascending: false }).limit(250)), getCapital()]).then(function (res) {
       var days = res[0] || [], cap = res[1];
       if (!days.length) { viewEl.innerHTML = '<div class="tablewrap"><div class="empty">No finished days yet. The first full day appears here after the run ends.</div></div>'; return; }
       var asc = days.slice().reverse(), co = 0, ca = 0, off = [], all = [];
@@ -633,7 +656,7 @@
   /* ---------- TRADES ---------- */
   function viewTrades() {
     var day = sessionStorageTake("tradeDay");
-    var query = sb.from("trades").select("*").order("entry_ts", { ascending: false }).limit(1000);
+    var query = sb.from(tbl("trades")).select("*").order("entry_ts", { ascending: false }).limit(1000);
     if (day) query = query.eq("trade_date", day);
     return q(query).then(function (rows) {
       rows = rows || [];
@@ -665,7 +688,7 @@
   var chartDay = null;
   function viewChart() {
     var day = chartDay || istDate();
-    return Promise.all([loadDay(day), q(sb.from("daily_summary").select("trade_date").order("trade_date", { ascending: false }).limit(30))]).then(function (res) {
+    return Promise.all([loadDay(day), q(sb.from(tbl("daily_summary")).select("trade_date").order("trade_date", { ascending: false }).limit(30))]).then(function (res) {
       var D = res[0], days = (res[1] || []).map(function (d) { return d.trade_date; });
       if (days.indexOf(istDate()) < 0) days.unshift(istDate());
       if (days.indexOf(day) < 0) days.push(day);
@@ -682,7 +705,7 @@
 
   /* ---------- WHY NO TRADES ---------- */
   function viewFilters() {
-    return q(sb.from("daily_summary").select("trade_date,skips").order("trade_date", { ascending: false }).limit(60)).then(function (rows) {
+    return q(sb.from(tbl("daily_summary")).select("trade_date,skips").order("trade_date", { ascending: false }).limit(60)).then(function (rows) {
       var tot = {}; (rows || []).forEach(function (d) { Object.keys(d.skips || {}).forEach(function (k) { tot[k] = (tot[k] || 0) + Number(d.skips[k]); }); });
       var keys = Object.keys(tot).sort(function (a, b) { return tot[b] - tot[a]; });
       if (!keys.length) { viewEl.innerHTML = '<div class="tablewrap"><div class="empty">Nothing recorded yet. After a few days this shows which rule blocked the most scans.</div></div>'; return; }

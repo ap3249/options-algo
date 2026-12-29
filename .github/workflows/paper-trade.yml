@@ -48,7 +48,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
-  trade-b:          # second strategy: target 3% / stop 3%, saved in the *_b tables
+  trade-b:          # second strategy: buy zone 20% of the box, saved in the *_b tables
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
