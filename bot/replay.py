@@ -4,6 +4,7 @@
     python replay.py                  every recorded day that has index candles below
     python replay.py 2026-12-28       one day
     python replay.py --b              strategy B
+    python replay.py --sweep          many target / stop / zone choices, best first
     python replay.py --set tp_pct=3 --set sl_pct=3
                                       try other numbers: any field of Config or LiveOpts
     python replay.py 2026-12-28 --skip 12:12=25350
@@ -14,14 +15,18 @@ Fills are at the recorded best ask / bid. No orders, no network, nothing is save
 """
 import argparse
 import bisect
+import contextlib
 import csv
 import glob
 import gzip
+import io
+import itertools
 import os
 import sys
 import tempfile
 import types
 from array import array
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta
 
@@ -186,6 +191,10 @@ class Replay:
                             columns=["open", "high", "low", "close", "volume"])
 
 
+LOADED: dict = {}
+SWEEP = {"tp_pct": (2, 3, 4, 5), "sl_pct": (2, 2.75, 3, 4), "low_box_zone": (0.2, 0.35)}
+
+
 def run_day(day: str, path: str, strategy_b: bool, out_dir: str, skip: tuple = (), changes: dict = {}):
     midnight = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=m.IST)
     symbols = m.DAY_SYMBOLS.get(midnight.weekday())
@@ -218,7 +227,9 @@ def run_day(day: str, path: str, strategy_b: bool, out_dir: str, skip: tuple = (
                 print(f"  [{now or clock.now():%H:%M:%S}] {msg}", flush=True)
 
     print(f"\n===== {day} {', '.join(symbols)} | strategy {'B' if strategy_b else 'A'} =====", flush=True)
-    data, ins = load(path, symbols)
+    if path not in LOADED:                               # --sweep reads each file only once per process
+        LOADED[path] = load(path, symbols)
+    data, ins = LOADED[path]
     clock = Clock(midnight)
     client = Replay(data, clock, early_candles(day, os.path.dirname(path)))
     clock.client = client
@@ -255,16 +266,53 @@ def stats(trades: list) -> str:
             f"net {sum(t['net_pnl'] for t in trades):+,.0f} | charges {sum(t['charges'] for t in trades):,.0f}")
 
 
+def sweep_one(job):
+    """One day with one choice of numbers, without printing the trades."""
+    day, path, changes = job
+    with tempfile.TemporaryDirectory() as out_dir, contextlib.redirect_stdout(io.StringIO()):
+        trades = run_day(day, path, False, out_dir, (), changes) or []
+    return [t["net_pnl"] for t in trades if t["phase"] == "official"]
+
+
+def sweep(days: list, found: dict, fixed: dict):
+    names = [n for n in SWEEP if n not in fixed]
+    combos = [dict(zip(names, v)) for v in itertools.product(*(SWEEP[n] for n in names))]
+    jobs = [(d, found[d], {**fixed, **{k: str(v) for k, v in c.items()}}) for d in days for c in combos]
+    print(f"Testing {len(combos)} choices on {len(days)} day(s). This takes a few minutes...", flush=True)
+    with ProcessPoolExecutor() as pool:
+        results = list(pool.map(sweep_one, jobs))
+    capital = SETTINGS["capital"]
+    table = []
+    for i, c in enumerate(combos):
+        per_day = [results[d * len(combos) + i] for d in range(len(days))]
+        trades = [p for day in per_day for p in day]
+        table.append((sum(trades) / capital * 100, c, [sum(d) / capital * 100 for d in per_day], trades))
+    table.sort(key=lambda r: r[0], reverse=True)
+    print("\nProfit and loss after charges, in % of the capital of one day\n")
+    print("".join(f"{n.replace('_pct', '').replace('low_box_', ''):>6}" for n in names)
+          + "".join(f"{d[5:]:>9}" for d in days) + f"{'total':>9}{'trades':>8}{'won':>6}")
+    for total, c, per_day, trades in table:
+        won = f"{sum(p > 0 for p in trades) / len(trades) * 100:.0f}%" if trades else "-"
+        print("".join(f"{c[n]:>6g}" for n in names) + "".join(f"{p:>+9.2f}" for p in per_day)
+              + f"{total:>+9.2f}{len(trades):>8}{won:>6}")
+    print(f"\nOnly {len(days)} day(s): the top row can easily be luck.")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("days", nargs="*", help="YYYY-MM-DD")
     ap.add_argument("--b", action="store_true", help="strategy B")
+    ap.add_argument("--sweep", action="store_true", help="compare target / stop / zone choices")
     ap.add_argument("--set", action="append", default=[], metavar="NAME=VALUE")
     ap.add_argument("--skip", action="append", default=[], metavar="HH:MM=STRIKE")
     ap.add_argument("--dir", default=os.environ.get("TICKS_DIR") or os.path.expanduser("~/ticks"))
     a = ap.parse_args()
     found = {os.path.basename(p)[6:16]: p for p in glob.glob(os.path.join(a.dir, "ticks_*.csv.gz"))}
     days = a.days or sorted(d for d in found if early_candles(d, a.dir))
+    if a.sweep:
+        days = [d for d in days if d in found and early_candles(d, a.dir)
+                and datetime.strptime(d, "%Y-%m-%d").weekday() in m.DAY_SYMBOLS]
+        return sweep(days, found, dict(x.split("=", 1) for x in a.set))
     total, rows = [], []
     with tempfile.TemporaryDirectory() as out_dir:
         for day in days:
