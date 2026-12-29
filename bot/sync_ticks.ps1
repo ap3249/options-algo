@@ -1,5 +1,6 @@
 # Download recorded tick files from GitHub to this Windows PC, then delete them from GitHub.
-# Result: one gzipped CSV per day in %USERPROFILE%\ticks, one tick per line.
+# Result in %USERPROFILE%\ticks, per day: ticks_<day>.csv.gz (one tick per line) and
+# depth_<day>.csv.gz (the 5 level order book at each option tick).
 #   powershell -ExecutionPolicy Bypass -File sync_ticks.ps1            sync now
 #   powershell -ExecutionPolicy Bypass -File sync_ticks.ps1 -Install   also sync every 30 minutes
 param([switch]$Install)
@@ -32,7 +33,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 public static class DayFile {
-    public static void Append(string ticks, string keys, string day, string output) {
+    public static void Append(string input, string keys, string day, string output, string header, int fields) {
         var info = new Dictionary<string, string>();
         if (File.Exists(keys))
             foreach (var line in File.ReadAllLines(keys)) {
@@ -46,13 +47,13 @@ public static class DayFile {
         using (var gzip = new GZipStream(file, CompressionMode.Compress))
         using (var w = new StreamWriter(gzip)) {
             w.NewLine = "\n";
-            if (isNew) w.WriteLine("date,time,symbol,side,strike,expiry,ltp,bid,ask,volume,key");
-            foreach (var line in File.ReadLines(ticks)) {
+            if (isNew) w.WriteLine(header);
+            foreach (var line in File.ReadLines(input)) {
                 var f = line.Split(',');
-                if (f.Length < 6) continue;
+                if (f.Length < fields) continue;
                 string meta;
                 if (!info.TryGetValue(f[1], out meta)) meta = f[1] + ",,,";
-                w.WriteLine(day + "," + f[0] + "," + meta + "," + f[2] + "," + f[3] + "," + f[4] + "," + f[5] + "," + f[1]);
+                w.WriteLine(day + "," + f[0] + "," + meta + "," + string.Join(",", f, 2, fields - 2) + "," + f[1]);
             }
         }
         if (isNew) File.Move(tmp, output); else File.Replace(tmp, output, null);
@@ -60,13 +61,19 @@ public static class DayFile {
 }
 '@
 
+$headers = @{
+    ticks = 'date,time,symbol,side,strike,expiry,ltp,bid,ask,volume,key'
+    depth = 'date,time,symbol,side,strike,expiry,bid1,bid_qty1,ask1,ask_qty1,bid2,bid_qty2,ask2,ask_qty2,bid3,bid_qty3,ask3,ask_qty3,bid4,bid_qty4,ask4,ask_qty4,bid5,bid_qty5,ask5,ask_qty5,key'
+}
+$fieldCount = @{ ticks = 6; depth = 22 }
+
 $artifacts = @()
 for ($page = 1; $page -le 10; $page++) {
     $json = gh api "repos/$repo/actions/artifacts?per_page=100&page=$page"
     if ($LASTEXITCODE -ne 0) { Log 'could not reach GitHub'; exit 1 }
     $found = @(($json | ConvertFrom-Json).artifacts)
     if ($found.Count -eq 0) { break }
-    $artifacts += $found | Where-Object { -not $_.expired -and $_.name -like 'ticks-*' }
+    $artifacts += $found | Where-Object { -not $_.expired -and $_.name -match '^(ticks|depth)-' }
 }
 
 $doneList = Join-Path $dest '.imported'    # artifacts already added, so a retry never adds them twice
@@ -76,12 +83,13 @@ foreach ($a in $artifacts) {
     try {
         if (-not (Select-String -Path $doneList -Pattern "^$($a.id)$" -Quiet)) {
             Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
-            gh run download ($a.name -replace '^ticks-', '') -R $repo -n $a.name -D $tmp
+            gh run download ($a.name -replace '^(ticks|depth)-', '') -R $repo -n $a.name -D $tmp
             if ($LASTEXITCODE -ne 0) { throw 'download failed' }
-            foreach ($f in Get-ChildItem $tmp -Filter 'ticks_*.csv') {
-                $stamp = $f.BaseName.Substring(6)
+            foreach ($f in Get-ChildItem $tmp -Filter '*.csv' | Where-Object { $_.Name -match '^(ticks|depth)_' }) {
+                $kind, $stamp = $f.BaseName.Split('_', 2)
                 $day = $stamp.Split('_')[0]
-                [DayFile]::Append($f.FullName, (Join-Path $tmp "keys_$stamp.csv"), $day, (Join-Path $dest "ticks_$day.csv.gz"))
+                [DayFile]::Append($f.FullName, (Join-Path $tmp "keys_$stamp.csv"), $day, (Join-Path $dest "${kind}_$day.csv.gz"),
+                                  $headers[$kind], $fieldCount[$kind])
             }
             Add-Content $doneList "$($a.id)"
         }

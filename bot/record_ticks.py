@@ -1,4 +1,9 @@
-"""Record live ticks (LTP, bid, ask) for Nifty, Sensex, VIX and options around the money. Never trades."""
+"""Record live ticks (LTP, bid, ask) for Nifty, Sensex, VIX and options around the money. Never trades.
+
+ticks_*.csv: time,key,ltp,bid,ask,volume
+depth_*.csv: time,key, then bid,bid_qty,ask,ask_qty for each of the 5 order book levels, best first.
+A depth row is written together with each option tick row. It is a separate file (and artifact), so a
+sync script that does not know about it cannot delete it."""
 import csv, math, os, time
 from datetime import datetime, timedelta, time as dtime
 
@@ -12,6 +17,54 @@ CLOSE = dtime(15, 31)   # start at 09:50 or later: GitHub kills a job after 6 ho
 
 TICKS_FROM, TICKS_TO = "09:50", "15:15"      # keep every tick; outside this window only the candle
 DB_STRIKES = 5          # strikes on each side of ATM: 22 options + the index
+
+
+DEPTH_LEVELS = 5
+
+
+class WithDepth:
+    """Stands in for the tick file: each tick row also writes that instrument's order book to the depth file."""
+
+    def __init__(self, ticks, depth):
+        self.ticks, self.depth, self.books = ticks, depth, {}
+
+    def write(self, line: str):
+        self.ticks.write(line)
+        try:                                        # the book must never stop the price recording
+            at, key, _ = line.split(",", 2)
+            book = self.books.get(key)
+            if book:                                # indexes have no order book
+                values = []
+                for i in range(DEPTH_LEVELS):
+                    q = book[i] if i < len(book) else {}
+                    values += [float(q.get("bidP") or 0), int(q.get("bidQ") or 0),
+                               float(q.get("askP") or 0), int(q.get("askQ") or 0)]
+                self.depth.write(f"{at},{key},{','.join(map(str, values))}\n")
+        except Exception as e:
+            print("depth row failed:", e, flush=True)
+
+    def flush(self):
+        self.ticks.flush()
+        self.depth.flush()
+
+    def close(self):
+        self.ticks.close()
+        self.depth.close()
+
+
+class DepthFeed(m.PriceFeed):
+    """The bot's price feed, also recording the 5 level order book."""
+
+    def __init__(self, token: str, ticks_path: str, depth_path: str):
+        super().__init__(token, ticks_path)
+        self.ticks = WithDepth(self.ticks, open(depth_path, "a", encoding="utf-8"))
+
+    def on_message(self, msg: dict):
+        for key, f in (msg.get("feeds") or {}).items():
+            level = ((f.get("fullFeed") or {}).get("marketFF") or {}).get("marketLevel") or {}
+            if level.get("bidAskQuote") and self.ticks:
+                self.ticks.books[key] = level["bidAskQuote"]
+        super().on_message(msg)
 
 
 class DbTicks:
@@ -140,7 +193,7 @@ def main():
     client = m.UpstoxClient(token)
     ins = m.load_instruments(list(m.LIVE_INDEX))
     stamp = f"{now:%Y-%m-%d_%H%M}"
-    feed = m.PriceFeed(token, f"ticks_{stamp}.csv")
+    feed = DepthFeed(token, f"ticks_{stamp}.csv", f"depth_{stamp}.csv")
     keys = set(ins["spot"].values()) | {ins["vix"]}
     seen: set = set()
     names = csv.writer(open(f"keys_{stamp}.csv", "w", newline=""))
@@ -186,7 +239,7 @@ def main():
     if db:
         db.flush(feed, final=True)
     feed.close(final=True)
-    print(f"keys: {len(keys)} | {summary(f'ticks_{stamp}.csv')} | feed error: {feed.error or 'none'}")
+    print(f"keys: {len(keys)} | {summary(f'ticks_{stamp}.csv')} | depth file: {os.path.getsize(f'depth_{stamp}.csv') / 1e6:.0f} MB | feed error: {feed.error or 'none'}")
 
 
 if __name__ == "__main__":
