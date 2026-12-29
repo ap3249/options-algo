@@ -57,6 +57,10 @@ EARLY = {
 }
 
 
+def best_ask(q: dict) -> float:
+    return m.best_price(q, "sell")
+
+
 def secs(t: str) -> float:
     return int(t[:2]) * 3600 + int(t[3:5]) * 60 + float(t[6:])
 
@@ -182,7 +186,14 @@ def run_day(day: str, path: str, strategy_b: bool, out_dir: str):
 
     class Engine(base):
         def log(self, msg, now=None, kind="info", meta=None):
-            if kind in ("trade", "limit", "error") or " trend at " in msg:
+            if "now watching" in msg:                        # show the price of the strikes it chose between
+                sym, side = msg.split(":")[0], msg.split()[-1]
+                spot = client.quotes([SPOT[sym]])[SPOT[sym]]["last_price"]
+                near = self.contracts_near(sym, side, spot)
+                qs = client.quotes([c["key"] for c in near])
+                msg += f" | spot {spot:.2f} | " + ", ".join(
+                    f"{c['strike']:g} ask {best_ask(qs[c['key']]):g}" for c in near if c["key"] in qs)
+            if kind in ("trade", "limit", "error") or " trend at " in msg or "now watching" in msg:
                 print(f"  [{now or clock.now():%H:%M:%S}] {msg}", flush=True)
 
     print(f"\n===== {day} {', '.join(symbols)} | strategy {'B' if strategy_b else 'A'} =====", flush=True)
