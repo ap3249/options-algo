@@ -1,0 +1,11 @@
+name: test-depth-sync
+on:
+  push:
+    branches: [test-depth-sync]
+jobs:
+  win:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - shell: powershell
+        run: ./wintest/run.ps1
