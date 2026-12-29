@@ -4,6 +4,8 @@
     python replay.py                  every recorded day that has index candles below
     python replay.py 2026-12-28       one day
     python replay.py --b              strategy B
+    python replay.py 2026-12-28 --skip 12:12=25350
+                                      at 12:12 do not let the bot choose strike 25350 (to compare with a live run)
 
 Entry and exit rules are the bot's own code; only the clock and the prices come from the file.
 Fills are at the recorded best ask / bid. No orders, no network, nothing is saved to the dashboard.
@@ -169,7 +171,7 @@ class Replay:
                             columns=["open", "high", "low", "close", "volume"])
 
 
-def run_day(day: str, path: str, strategy_b: bool, out_dir: str):
+def run_day(day: str, path: str, strategy_b: bool, out_dir: str, skip: tuple = ()):
     midnight = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=m.IST)
     symbols = m.DAY_SYMBOLS.get(midnight.weekday())
     if not symbols:
@@ -185,6 +187,10 @@ def run_day(day: str, path: str, strategy_b: bool, out_dir: str):
     cfg = replace(cfg, variants="", test_exits="")
 
     class Engine(base):
+        def pick_contract(self, sym, side, cand):
+            now = f"{clock.now():%H:%M}"
+            return super().pick_contract(sym, side, [c for c in cand if (now, c["strike"]) not in skip])
+
         def log(self, msg, now=None, kind="info", meta=None):
             if "now watching" in msg:                        # show the price of the strikes it chose between
                 sym, side = msg.split(":")[0], msg.split()[-1]
@@ -242,6 +248,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("days", nargs="*", help="YYYY-MM-DD")
     ap.add_argument("--b", action="store_true", help="strategy B")
+    ap.add_argument("--skip", action="append", default=[], metavar="HH:MM=STRIKE")
     ap.add_argument("--dir", default=os.environ.get("TICKS_DIR") or os.path.expanduser("~/ticks"))
     a = ap.parse_args()
     found = {os.path.basename(p)[6:16]: p for p in glob.glob(os.path.join(a.dir, "ticks_*.csv.gz"))}
@@ -252,7 +259,8 @@ def main():
             if day not in found or day not in EARLY:
                 print(f"{day}: {'no tick file in ' + a.dir if day not in found else 'no early index candles'}")
                 continue
-            trades = run_day(day, found[day], a.b, out_dir)
+            skip = {(at, float(strike)) for at, strike in (x.split("=") for x in a.skip)}
+            trades = run_day(day, found[day], a.b, out_dir, skip)
             if trades is None:
                 continue
             official = [t for t in trades if t["phase"] == "official"]
