@@ -4,6 +4,8 @@
     python replay.py                  every recorded day that has index candles below
     python replay.py 2026-12-28       one day
     python replay.py --b              strategy B
+    python replay.py --set tp_pct=3 --set sl_pct=3
+                                      try other numbers: any field of Config or LiveOpts
     python replay.py 2026-12-28 --skip 12:12=25350
                                       at 12:12 do not let the bot choose strike 25350 (to compare with a live run)
 
@@ -171,7 +173,7 @@ class Replay:
                             columns=["open", "high", "low", "close", "volume"])
 
 
-def run_day(day: str, path: str, strategy_b: bool, out_dir: str, skip: tuple = ()):
+def run_day(day: str, path: str, strategy_b: bool, out_dir: str, skip: tuple = (), changes: dict = {}):
     midnight = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=m.IST)
     symbols = m.DAY_SYMBOLS.get(midnight.weekday())
     if not symbols:
@@ -185,6 +187,9 @@ def run_day(day: str, path: str, strategy_b: bool, out_dir: str, skip: tuple = (
         cfg = replace(cfg, **b.OVERRIDES)
         opts = replace(opts, poll_sec=b.STEP_SEC, feed_poll_sec=b.STEP_SEC)
     cfg = replace(cfg, variants="", test_exits="")
+    cfg, opts, applied = m.apply_settings(cfg, opts, changes)          # --set wins over everything
+    if set(changes) - set(applied):
+        sys.exit(f"Unknown or invalid --set: {', '.join(sorted(set(changes) - set(applied)))}")
 
     class Engine(base):
         def pick_contract(self, sym, side, cand):
@@ -248,6 +253,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("days", nargs="*", help="YYYY-MM-DD")
     ap.add_argument("--b", action="store_true", help="strategy B")
+    ap.add_argument("--set", action="append", default=[], metavar="NAME=VALUE")
     ap.add_argument("--skip", action="append", default=[], metavar="HH:MM=STRIKE")
     ap.add_argument("--dir", default=os.environ.get("TICKS_DIR") or os.path.expanduser("~/ticks"))
     a = ap.parse_args()
@@ -260,7 +266,7 @@ def main():
                 print(f"{day}: {'no tick file in ' + a.dir if day not in found else 'no early index candles'}")
                 continue
             skip = {(at, float(strike)) for at, strike in (x.split("=") for x in a.skip)}
-            trades = run_day(day, found[day], a.b, out_dir, skip)
+            trades = run_day(day, found[day], a.b, out_dir, skip, dict(x.split("=", 1) for x in a.set))
             if trades is None:
                 continue
             official = [t for t in trades if t["phase"] == "official"]
