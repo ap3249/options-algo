@@ -1863,7 +1863,7 @@ def run(engine: LiveEngine, opts: LiveOpts):
                 status = "done"
                 break
             feed = engine.c.feed
-            if feed.live != feed_live and (feed.live or time.time() - feed.started > 5):
+            if feed.live != feed_live and (feed.live or (feed.started and time.time() - feed.started > 5)):
                 feed_live = feed.live
                 engine.log("Price feed: live websocket" if feed_live else
                            f"Price feed: websocket down, using REST every {REST_EVERY:g}s. {feed.error}",
