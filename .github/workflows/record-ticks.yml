@@ -26,6 +26,13 @@ jobs:
             bot/keys_*.csv
           if-no-files-found: ignore
           retention-days: 90
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: candles-${{ github.run_id }}
+          path: bot/candles_*.csv
+          if-no-files-found: ignore
+          retention-days: 90
       # separate artifact: a sync script that only knows "ticks-" leaves it on GitHub
       - if: always()
         uses: actions/upload-artifact@v4

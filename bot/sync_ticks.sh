@@ -1,7 +1,8 @@
 #!/bin/bash
 # Download recorded tick files from GitHub to this Mac, then delete them from GitHub.
 # Result in ~/ticks, per day: ticks_<day>.csv.gz (one tick per line) and
-# depth_<day>.csv.gz (the 5 level order book at each option tick).
+# depth_<day>.csv.gz (the 5 level order book at each option tick), and candles_<day>.csv
+# (index candles before recording starts).
 #   bash sync_ticks.sh            sync now
 #   bash sync_ticks.sh --install  also sync at every login and every 30 minutes
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
@@ -31,7 +32,7 @@ PLIST
 fi
 
 ids=$(gh api --paginate "repos/$REPO/actions/artifacts?per_page=100" \
-      -q '.artifacts[] | select(.expired == false and (.name | test("^(ticks|depth)-"))) | .id') || exit 1
+      -q '.artifacts[] | select(.expired == false and (.name | test("^(ticks|depth|candles)-"))) | .id') || exit 1
 HEADER="date,time,symbol,side,strike,expiry,ltp,bid,ask,volume,key"
 DEPTH_HEADER="date,time,symbol,side,strike,expiry,bid1,bid_qty1,ask1,ask_qty1,bid2,bid_qty2,ask2,ask_qty2,bid3,bid_qty3,ask3,ask_qty3,bid4,bid_qty4,ask4,ask_qty4,bid5,bid_qty5,ask5,ask_qty5,key"
 
@@ -39,6 +40,11 @@ DEPTH_HEADER="date,time,symbol,side,strike,expiry,bid1,bid_qty1,ask1,ask_qty1,bi
 append_days() {
     local f name kind stamp day keys out header fields
     set -o pipefail
+    for f in "$1"/candles_*.csv; do                  # one small file per day
+        [ -s "$f" ] || continue
+        name="${f##*/}"; stamp="${name#*_}"
+        cp "$f" "$DEST/candles_${stamp%%_*}.csv" || return 1
+    done
     for f in "$1"/ticks_*.csv "$1"/depth_*.csv; do
         [ -e "$f" ] || continue
         name="${f##*/}"; kind="${name%%_*}"; stamp="${name#*_}"; stamp="${stamp%.csv}"; day="${stamp%%_*}"

@@ -2,6 +2,7 @@
 
 ticks_*.csv: time,key,ltp,bid,ask,volume
 depth_*.csv: time,key, then bid,bid_qty,ask,ask_qty for each of the 5 order book levels, best first.
+candles_*.csv: symbol,time,open,high,low,close: 5 minute index candles from before recording starts (for replay.py).
 A depth row is written together with each option tick row. It is a separate file (and artifact), so a
 sync script that does not know about it cannot delete it."""
 import csv, math, os, time
@@ -164,6 +165,21 @@ def strikes_needed(client, key: str, strikes: list, today) -> int:
         return STRIKES
 
 
+def save_early_candles(client, spots: dict, path: str):
+    """The index candles from the open to 09:50, which replay.py needs and the ticks do not cover."""
+    rows = []
+    for sym, key in spots.items():
+        try:
+            df = client.intraday(key, 5)
+            for ts, x in df[df.index.time < dtime(9, 50)].iterrows():
+                rows.append([sym, f"{ts:%H:%M}", x["open"], x["high"], x["low"], x["close"]])
+        except Exception as e:
+            print(f"early candles failed for {sym}:", e, flush=True)
+    with open(path, "w", newline="") as f:
+        csv.writer(f).writerows(rows)
+    print(f"early index candles saved: {len(rows)}", flush=True)
+
+
 def summary(path: str) -> str:
     """Totals for the run log: tick count, speed, the longest silence of the whole feed and file size."""
     ticks, gap, gap_at, last = 0, 0.0, "-", None
@@ -239,6 +255,7 @@ def main():
     if db:
         db.flush(feed, final=True)
     feed.close(final=True)
+    save_early_candles(client, ins["spot"], f"candles_{stamp}.csv")
     print(f"keys: {len(keys)} | {summary(f'ticks_{stamp}.csv')} | depth file: {os.path.getsize(f'depth_{stamp}.csv') / 1e6:.0f} MB | feed error: {feed.error or 'none'}")
 
 

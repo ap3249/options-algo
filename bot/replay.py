@@ -69,6 +69,19 @@ def secs(t: str) -> float:
     return int(t[:2]) * 3600 + int(t[3:5]) * 60 + float(t[6:])
 
 
+def early_candles(day: str, folder: str) -> dict:
+    """Index candles before recording starts: {index key: "HH:MM,o,h,l,c" lines}."""
+    path = os.path.join(folder, f"candles_{day}.csv")
+    if not os.path.exists(path):                        # days recorded before the recorder saved them
+        return {SPOT["NIFTY"]: EARLY[day]} if day in EARLY else {}
+    out: dict = {}
+    with open(path) as f:
+        for line in f:
+            symbol, rest = line.strip().split(",", 1)
+            out[SPOT[symbol]] = out.get(SPOT[symbol], "") + rest + "\n"
+    return out
+
+
 def load(path: str, symbols: list):
     """-> {key: (times, ltps, bids, asks, volumes)}, instruments of the traded symbols."""
     data, ins = {}, {"spot": {s: SPOT[s] for s in symbols}, "vix": VIX,
@@ -154,7 +167,7 @@ class Replay:
     def intraday(self, key: str, interval: int = 5) -> pd.DataFrame:
         bars, width = {}, interval * 60
         if key in SPOT.values() and interval == 5:
-            for line in self.early.split():
+            for line in self.early.get(key, "").split():
                 at, *ohlc = line.split(",")
                 bars[int(secs(at + ":00"))] = [float(x) for x in ohlc] + [0]
         d = self.data.get(key)
@@ -207,7 +220,7 @@ def run_day(day: str, path: str, strategy_b: bool, out_dir: str, skip: tuple = (
     print(f"\n===== {day} {', '.join(symbols)} | strategy {'B' if strategy_b else 'A'} =====", flush=True)
     data, ins = load(path, symbols)
     clock = Clock(midnight)
-    client = Replay(data, clock, EARLY[day])
+    client = Replay(data, clock, early_candles(day, os.path.dirname(path)))
     clock.client = client
     real_time, real_now = m.time, m.now_ist
     m.time, m.now_ist = clock, clock.now
@@ -251,11 +264,11 @@ def main():
     ap.add_argument("--dir", default=os.environ.get("TICKS_DIR") or os.path.expanduser("~/ticks"))
     a = ap.parse_args()
     found = {os.path.basename(p)[6:16]: p for p in glob.glob(os.path.join(a.dir, "ticks_*.csv.gz"))}
-    days = a.days or sorted(d for d in found if d in EARLY)
+    days = a.days or sorted(d for d in found if early_candles(d, a.dir))
     total, rows = [], []
     with tempfile.TemporaryDirectory() as out_dir:
         for day in days:
-            if day not in found or day not in EARLY:
+            if day not in found or not early_candles(day, a.dir):
                 print(f"{day}: {'no tick file in ' + a.dir if day not in found else 'no early index candles'}")
                 continue
             skip = {(at, float(strike)) for at, strike in (x.split("=") for x in a.skip)}
