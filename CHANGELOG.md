@@ -7,7 +7,7 @@
 | 2026-12-25 | Tick recording started (GitHub Actions) |
 | 2026-12-29 | Order book (5 levels) recorded; Strategy B changed to a 20% buy zone |
 | 2026-12-30 | Compounding balance for A and B (used from 31 Dec) |
-| not yet | Moved to AWS |
+| 2026-12-30 | Moved to AWS (Mumbai, t3.small, options-bot); first run there 31 Dec; cron-job.org jobs disabled |
 
 Which code ran on a day: the `runs` table (`github_run_url`) links every run; on AWS it links the commit.
 
