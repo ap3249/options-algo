@@ -1,0 +1,10 @@
+# One strategy per line:  name: b, key=value, key=value
+# "b" starts from strategy B, otherwise from strategy A. Keys are the fields of Config / LiveOpts.
+A now: a
+B now: b
+A target 3 stop 3: tp_pct=3, sl_pct=3
+B target 3 stop 3: b, tp_pct=3, sl_pct=3
+B stop 2: b, sl_pct=2
+B stop 3: b, sl_pct=3
+B no entry after 12: b, entry_end=12:00
+A zone 0.25: low_box_zone=0.25
