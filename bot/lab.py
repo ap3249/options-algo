@@ -6,13 +6,18 @@
     python lab.py --days 2026-12-30                 only some days
     python lab.py --grid                            every target / stop / zone mix, shows the best 15
 
+A day already tested with the same numbers is not run again (saved in ~/ticks/lab_cache.json until the
+bot's code or the tick file changes).
+
 Uses replay.py, so the rules are the bot's own code and fills are at the best ask / bid.
 """
 import argparse
 import contextlib
 import glob
+import hashlib
 import io
 import itertools
+import json
 import os
 import tempfile
 from concurrent.futures import ProcessPoolExecutor
@@ -48,9 +53,50 @@ def parse(text: str):
 def one(job):
     """One strategy on one day -> list of official net P&L per trade."""
     day, path, strategy_b, changes = job
+    if path not in replay.LOADED:
+        replay.LOADED.clear()                       # keep one day in memory, not all of them
     with tempfile.TemporaryDirectory() as out_dir, contextlib.redirect_stdout(io.StringIO()):
         trades = replay.run_day(day, path, strategy_b, out_dir, (), changes) or []
     return [t["net_pnl"] for t in trades if t["phase"] == "official"]
+
+
+def code_version() -> str:
+    """Changes whenever the trading rules or the replay change, so old results are not reused."""
+    folder = os.path.dirname(os.path.abspath(__file__))
+    h = hashlib.sha1()
+    for name in ("options_live.py", "options_live_b.py", "replay.py"):
+        with open(os.path.join(folder, name), "rb") as f:
+            h.update(f.read())
+    return h.hexdigest()[:10]
+
+
+def run_all(jobs: list, cache_path: str) -> list:
+    """Results in the order of jobs; only the ones not in the cache are computed, one day after another."""
+    version = code_version()
+    keys = [json.dumps([version, day, os.path.getsize(path), b, sorted(changes.items())])
+            for day, path, b, changes in jobs]
+    try:
+        with open(cache_path) as f:
+            cache = json.load(f)
+    except (OSError, ValueError):
+        cache = {}
+    todo = sorted((i for i, k in enumerate(keys) if k not in cache), key=lambda i: jobs[i][0])
+    print(f"{len(jobs) - len(todo)} already tested, {len(todo)} to run", flush=True)
+
+    def save():
+        with open(cache_path + ".tmp", "w") as f:
+            json.dump(cache, f)
+        os.replace(cache_path + ".tmp", cache_path)
+
+    if todo:
+        with ProcessPoolExecutor() as pool:
+            for n, (i, result) in enumerate(zip(todo, pool.map(one, [jobs[i] for i in todo])), 1):
+                cache[keys[i]] = result
+                if n % 10 == 0 or n == len(todo):
+                    save()                              # stopping half way keeps what is done
+                if n % 25 == 0:
+                    print(f"  {n}/{len(todo)} done", flush=True)
+    return [cache[k] for k in keys]
 
 
 def main():
@@ -75,12 +121,7 @@ def main():
 
     print(f"{len(strategies)} strategies x {len(days)} day(s). This takes a few minutes...", flush=True)
     jobs = [(d, found[d], b, changes) for _, b, changes in strategies for d in days]
-    with ProcessPoolExecutor() as pool:
-        results = []
-        for result in pool.map(one, jobs):
-            results.append(result)
-            if len(results) % 25 == 0:
-                print(f"  {len(results)}/{len(jobs)} done", flush=True)
+    results = run_all(jobs, os.path.join(a.dir, "lab_cache.json"))
 
     capital = replay.SETTINGS["capital"]
     table = []
