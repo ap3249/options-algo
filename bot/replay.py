@@ -11,7 +11,8 @@
                                       at 12:12 do not let the bot choose strike 25350 (to compare with a live run)
 
 Entry and exit rules are the bot's own code; only the clock and the prices come from the file.
-Fills are at the recorded best ask / bid. No orders, no network, nothing is saved to the dashboard.
+Fills are at the recorded best ask / bid. With --depth a second table shows what the same trades cost
+when the whole quantity is filled from the 5 level order book (depth_<day>.csv.gz). No orders, no network, nothing is saved to the dashboard.
 """
 import argparse
 import bisect
@@ -72,6 +73,75 @@ def best_ask(q: dict) -> float:
 
 def secs(t: str) -> float:
     return int(t[:2]) * 3600 + int(t[3:5]) * 60 + float(t[6:])
+
+
+def walk(levels: list, qty: int):
+    """Average price for qty over [(price, quantity)], best first -> (price, quantity not visible in the book)."""
+    levels = [(p, q) for p, q in levels if p > 0 and q > 0]
+    if not levels:
+        return None, qty
+    left, value = qty, 0.0
+    for price, available in levels:
+        take = min(left, available)
+        value, left = value + take * price, left - take
+        if not left:
+            break
+    return (value + left * levels[-1][0]) / qty, left       # the rest at the worst visible price
+
+
+def books_at(path: str, wanted: list) -> list:
+    """For every (instrument key, second of day): the last order book row recorded up to then."""
+    found, at = [None] * len(wanted), [-1.0] * len(wanted)
+    by_key: dict = {}
+    for i, (key, second) in enumerate(wanted):
+        by_key.setdefault(key, []).append((i, second))
+    with gzip.open(path, "rt", newline="") as f:
+        next(f)
+        for line in f:
+            line = line.rstrip()
+            todo = by_key.get(line[line.rfind(",") + 1:])
+            if not todo:
+                continue
+            r = line.split(",")
+            if len(r) != 27:
+                continue
+            t = secs(r[1])
+            for i, second in todo:
+                if at[i] <= t <= second + 0.001:
+                    found[i], at[i] = r[6:26], t
+    return found
+
+
+def book_report(path: str, fills: list):
+    """The replayed trades again, filled from the order book. Entry and exit moments stay the same."""
+    if not os.path.exists(path):
+        print(f"  no order book file: {path}")
+        return
+    if not fills:
+        return
+    books = books_at(path, [(f["key"], s) for f in fills for s in (f["in"], f["out"])])
+    print("\n  Order book fills (average price for the full quantity)")
+    total_best = total_book = 0.0
+    for n, f in enumerate(fills):
+        t, cfg = f["trade"], f["cfg"]
+        buy, sell = books[2 * n], books[2 * n + 1]
+        if buy is None or sell is None:
+            print(f"  {t['entry_time']} {t['symbol']} {t['side']} {t['strike']:g}: no order book row")
+            continue
+        entry, short_in = walk([(float(buy[i + 2]), float(buy[i + 3])) for i in range(0, 20, 4)], t["qty"])
+        exit_, short_out = walk([(float(sell[i]), float(sell[i + 1])) for i in range(0, 20, 4)], t["qty"])
+        if entry is None or exit_ is None:
+            print(f"  {t['entry_time']} {t['symbol']} {t['side']} {t['strike']:g}: order book side is empty")
+            continue
+        net = (exit_ - entry) * t["qty"] - m.charges(cfg, entry * t["qty"], exit_ * t["qty"])
+        note = f" | not in 5 levels: buy {short_in:g}, sell {short_out:g}" if short_in or short_out else ""
+        print(f"  {t['entry_time']} {t['symbol']} {t['side']} {t['strike']:g} qty {t['qty']} | "
+              f"buy {t['entry_premium']:g} -> {entry:.2f} | sell {t['exit_premium']:g} -> {exit_:.2f} | "
+              f"net {t['net_pnl']:+,.0f} -> {net:+,.0f}{note}")
+        if t["phase"] == "official":
+            total_best, total_book = total_best + t["net_pnl"], total_book + net
+    print(f"  official total: best price {total_best:+,.0f} | order book {total_book:+,.0f} "
+          f"| difference {total_book - total_best:+,.0f}")
 
 
 def early_candles(day: str, folder: str) -> dict:
@@ -195,7 +265,8 @@ LOADED: dict = {}
 SWEEP = {"tp_pct": (2, 3, 4, 5), "sl_pct": (2, 2.75, 3, 4), "low_box_zone": (0.2, 0.35)}
 
 
-def run_day(day: str, path: str, strategy_b: bool, out_dir: str, skip: tuple = (), changes: dict = {}):
+def run_day(day: str, path: str, strategy_b: bool, out_dir: str, skip: tuple = (), changes: dict = {},
+            fills: list | None = None):
     midnight = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=m.IST)
     symbols = m.DAY_SYMBOLS.get(midnight.weekday())
     if not symbols:
@@ -211,6 +282,14 @@ def run_day(day: str, path: str, strategy_b: bool, out_dir: str, skip: tuple = (
         sys.exit(f"Unknown or invalid --set: {', '.join(sorted(set(changes) - set(applied)))}")
 
     class Engine(m.LiveEngine):
+        def close_pos(self, now, exit_fill, reason):
+            p = self.pos
+            super().close_pos(now, exit_fill, reason)
+            if fills is not None:
+                since = lambda when: (when - midnight).total_seconds()
+                fills.append({"key": p["key"], "in": since(p["entry_time"]), "out": since(now),
+                              "trade": self.trades[-1], "cfg": self.cfg})
+
         def pick_contract(self, sym, side, cand):
             now = f"{clock.now():%H:%M}"
             return super().pick_contract(sym, side, [c for c in cand if (now, c["strike"]) not in skip])
@@ -302,6 +381,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("days", nargs="*", help="YYYY-MM-DD")
     ap.add_argument("--b", action="store_true", help="strategy B")
+    ap.add_argument("--depth", action="store_true", help="also fill the trades from the 5 level order book")
     ap.add_argument("--sweep", action="store_true", help="compare target / stop / zone choices")
     ap.add_argument("--set", action="append", default=[], metavar="NAME=VALUE")
     ap.add_argument("--skip", action="append", default=[], metavar="HH:MM=STRIKE")
@@ -320,9 +400,12 @@ def main():
                 print(f"{day}: {'no tick file in ' + a.dir if day not in found else 'no early index candles'}")
                 continue
             skip = {(at, float(strike)) for at, strike in (x.split("=") for x in a.skip)}
-            trades = run_day(day, found[day], a.b, out_dir, skip, dict(x.split("=", 1) for x in a.set))
+            fills = [] if a.depth else None
+            trades = run_day(day, found[day], a.b, out_dir, skip, dict(x.split("=", 1) for x in a.set), fills)
             if trades is None:
                 continue
+            if a.depth:
+                book_report(os.path.join(a.dir, f"depth_{day}.csv.gz"), fills)
             official = [t for t in trades if t["phase"] == "official"]
             rows.append(f"{day}  official: {stats(official)}")
             if len(trades) > len(official):
