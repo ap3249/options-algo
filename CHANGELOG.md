@@ -15,6 +15,7 @@ Which code ran on a day: the `runs` table (`github_run_url`) links every run; on
 
 | Date | Time | Commit | Change |
 |---|---|---|---|
+| 2026-12-30 | 16:55 | cfe24b9 | Lab: --grid for every target / stop / zone mix |
 | 2026-12-30 | 16:45 | 2ff5d58 | Lab: many strategies on all days in one command |
 | 2026-12-30 | 16:35 | 5f11df0 | Replay: same premium candles as live (variants on) |
 | 2026-12-30 | 16:30 | 0c208c7 | Replay: order book fills (--depth) |
