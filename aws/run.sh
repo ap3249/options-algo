@@ -27,7 +27,8 @@ case "$job" in
     ticks)
         work="$TICKS/raw/$(date +%F_%H%M)"
         mkdir -p "$work" && cd "$work" || exit 1
-        timeout 7h "$py" "$REPO/bot/record_ticks.py"
+        # ticks stay in files only, as on GitHub: no database keys for the recorder
+        env -u SUPABASE_URL -u SUPABASE_SERVICE_KEY timeout 7h "$py" "$REPO/bot/record_ticks.py"
         # the raw files are removed only after they are safely packed
         bash "$REPO/bot/sync_ticks.sh" --local "$work" && cd "$TICKS" && rm -rf "$work" ;;
     *)
