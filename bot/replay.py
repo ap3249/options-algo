@@ -265,6 +265,15 @@ LOADED: dict = {}
 SWEEP = {"tp_pct": (2, 3, 4, 5), "sl_pct": (2, 2.75, 3, 4), "low_box_zone": (0.2, 0.35)}
 
 
+def b_overrides() -> dict:
+    """Strategy B's numbers. Importing options_live_b also patches the bot (B's zone would win over --set and
+    stay on for later A runs in the same process), so the patches are undone here."""
+    saved = m.apply_settings, m.Store
+    import options_live_b
+    m.apply_settings, m.Store = saved
+    return options_live_b.OVERRIDES
+
+
 def run_day(day: str, path: str, strategy_b: bool, out_dir: str, skip: tuple = (), changes: dict = {},
             fills: list | None = None):
     midnight = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=m.IST)
@@ -274,8 +283,7 @@ def run_day(day: str, path: str, strategy_b: bool, out_dir: str, skip: tuple = (
         return None
     cfg, opts, _ = m.apply_settings(m.Config(), m.LiveOpts(), SETTINGS)
     if strategy_b:
-        import options_live_b as b
-        cfg = replace(cfg, **b.OVERRIDES)
+        cfg = replace(cfg, **b_overrides())
     # variants stay on as in the live run: their shadow trades add prices to the same premium candles
     cfg = replace(cfg, test_exits="")
     cfg, opts, applied = m.apply_settings(cfg, opts, changes)          # --set wins over everything
