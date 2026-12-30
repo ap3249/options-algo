@@ -5,6 +5,7 @@
 # (index candles before recording starts).
 #   bash sync_ticks.sh            sync now
 #   bash sync_ticks.sh --install  also sync at every login and every 30 minutes
+#   bash sync_ticks.sh --local DIR  no GitHub: pack the recorder files in DIR into the day files
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 REPO="ap3249/options-algo"
 DEST="${TICKS_DIR:-$HOME/ticks}"
@@ -31,8 +32,6 @@ PLIST
     exit
 fi
 
-ids=$(gh api --paginate "repos/$REPO/actions/artifacts?per_page=100" \
-      -q '.artifacts[] | select(.expired == false and (.name | test("^(ticks|depth|candles)-"))) | .id') || exit 1
 HEADER="date,time,symbol,side,strike,expiry,ltp,bid,ask,volume,key"
 DEPTH_HEADER="date,time,symbol,side,strike,expiry,bid1,bid_qty1,ask1,ask_qty1,bid2,bid_qty2,ask2,ask_qty2,bid3,bid_qty3,ask3,ask_qty3,bid4,bid_qty4,ask4,ask_qty4,bid5,bid_qty5,ask5,ask_qty5,key"
 
@@ -64,6 +63,12 @@ append_days() {
     done
 }
 
+if [ "$1" = "--local" ]; then     # pack the raw files of folder $2 (used on the AWS server)
+    append_days "$2"; exit
+fi
+
+ids=$(gh api --paginate "repos/$REPO/actions/artifacts?per_page=100" \
+      -q '.artifacts[] | select(.expired == false and (.name | test("^(ticks|depth|candles)-"))) | .id') || exit 1
 done_list="$DEST/.imported"      # artifacts already added, so a retry never adds them twice
 touch "$done_list"
 for id in $ids; do
