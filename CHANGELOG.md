@@ -15,6 +15,7 @@ Which code ran on a day: the `runs` table (`github_run_url`) links every run; on
 
 | Date | Time | Commit | Change |
 |---|---|---|---|
+| 2026-12-30 | 16:30 | 0c208c7 | Replay: order book fills (--depth) |
 | 2026-12-30 | 14:52 | 226454d | Dashboard: show the compounding balance of A and B |
 | 2026-12-30 | 14:51 | 201c582 | Start each day with the compounded paper balance |
 | 2026-12-29 | 18:04 | 0ab74c9 | Replay: --sweep compares target, stop and zone choices |
