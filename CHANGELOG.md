@@ -15,6 +15,7 @@ Which code ran on a day: the `runs` table (`github_run_url`) links every run; on
 
 | Date | Time | Commit | Change |
 |---|---|---|---|
+| 2026-12-30 | 17:15 | 271affd | Fix: replay / lab ignored the zone for B runs and leaked it into A runs |
 | 2026-12-30 | 17:05 | 6248e62 | Lab: saved results, only new days are run |
 | 2026-12-30 | 16:55 | cfe24b9 | Lab: --grid for every target / stop / zone mix |
 | 2026-12-30 | 16:45 | 2ff5d58 | Lab: many strategies on all days in one command |
