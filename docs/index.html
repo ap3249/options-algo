@@ -378,6 +378,20 @@
   }
   function getCapital() { return q(sb.from("settings").select("data").eq("id", 1).maybeSingle()).then(function (d) { return num(d && d.data && d.data.capital) || DEFAULT_CAPITAL; }); }
 
+  function getBalances() {                       // compounding paper balance, A and B kept apart
+    return q(sb.from("paper_balance").select("*").order("trade_date", { ascending: false }).limit(1000))
+      .then(function (d) { return d || []; }, function () { return []; });
+  }
+  function balanceCards(rows) {
+    var cards = ["A", "B"].map(function (k) {
+      var r = rows.filter(function (x) { return x.strategy === k; })[0];
+      if (!r) return "";
+      return '<div class="card stat"><div class="label">Strategy ' + k + ' balance</div><div class="value">' + inr(r.end_balance) + '</div><div class="sub">' +
+        sinr(r.pnl) + " on " + esc(shortDate(r.trade_date)) + " \u00b7 started with " + inr(100000) + "</div></div>";
+    }).join("");
+    return cards ? '<div class="grid">' + cards + "</div>" : "";
+  }
+
   /* ---------- what the bot reads: data, chart, snapshot window ---------- */
   function hhmm(t) { return new Date(t).toLocaleTimeString("en-GB", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit" }); }
   function px2(n) { return Number(n).toLocaleString("en-IN", { maximumFractionDigits: 2 }); }
@@ -579,10 +593,11 @@
       q(sb.from(tbl("live_status")).select("*").eq("id", 1).maybeSingle()),
       q(sb.from(tbl("trades")).select("*").eq("trade_date", today).order("entry_ts", { ascending: true })),
       loadDay(today),
-      getCapital()
+      getCapital(),
+      getBalances()
     ]).then(function (res) {
       var st = res[0], trades = res[1] || [], D = res[2], capital = res[3];
-      var html = '<div class="stack">';
+      var html = '<div class="stack">' + balanceCards(res[4]);
       if (!st || st.trade_date !== today) {
         html += '<div class="banner">No run has reported yet today. The run starts around 10:00 IST on Monday to Thursday (Nifty Mon and Tue, Sensex Wed and Thu). ' + (st ? "Last run: " + esc(shortDate(st.trade_date)) + "." : "") + "</div>";
       }
@@ -625,8 +640,9 @@
 
   /* ---------- HISTORY ---------- */
   function viewHistory() {
-    return Promise.all([q(sb.from(tbl("daily_summary")).select("*").order("trade_date", { ascending: false }).limit(250)), getCapital()]).then(function (res) {
+    return Promise.all([q(sb.from(tbl("daily_summary")).select("*").order("trade_date", { ascending: false }).limit(250)), getCapital(), getBalances()]).then(function (res) {
       var days = res[0] || [], cap = res[1];
+      var bal = res[2].filter(function (r) { return r.strategy === (STRAT ? "B" : "A"); });
       if (!days.length) { viewEl.innerHTML = '<div class="tablewrap"><div class="empty">No finished days yet. The first full day appears here after the run ends.</div></div>'; return; }
       var asc = days.slice().reverse(), co = 0, ca = 0, off = [], all = [];
       asc.forEach(function (d) { co += num(d.official_pnl) / cap * 100; ca += (num(d.official_pnl) + num(d.after_limit_pnl)) / cap * 100; off.push(co); all.push(ca); });
@@ -637,6 +653,12 @@
         '<div class="card stat"><div class="label">Official P&amp;L (with the daily limits)</div><div class="value ' + cls(tot) + '">' + sinr(tot) + '</div><div class="sub">' + pct(tot / cap * 100) + " of " + inr(cap) + " per day, added up</div></div>" +
         '<div class="card stat"><div class="label">If trading had continued</div><div class="value ' + cls(totAll) + '">' + sinr(totAll) + '</div><div class="sub">' + pct(totAll / cap * 100) + " added up</div></div></div>" +
         '<div><h2 class="sec">Running total (each day starts from the same capital)</h2><div class="card">' + lineChart([{ name: "Official (stops at the limits)", color: "var(--accent)", values: off }, { name: "If trading had continued", color: "var(--warn)", values: all }], asc.map(function (d) { return shortDate(d.trade_date); })) + "</div></div>" +
+        '<div><h2 class="sec">Compounding balance, strategy ' + (STRAT ? "B" : "A") + '</h2>' + table([
+          { h: "Date", v: function (r) { return esc(shortDate(r.trade_date)); } },
+          { h: "Start", num: 1, v: function (r) { return inr(r.start_balance); } },
+          { h: "P&L", num: 1, cls: function (r) { return cls(r.pnl); }, v: function (r) { return sinr(r.pnl); } },
+          { h: "End", num: 1, v: function (r) { return inr(r.end_balance); } }
+        ], bal, { empty: "No balance yet." }) + "</div>" +
         '<div><h2 class="sec">Day by day</h2>' + table([
           { h: "Date", v: function (d) { return esc(shortDate(d.trade_date)); } },
           { h: "Result", v: function (d) { var s = DAYSTATUS[d.status] || [d.status || "–", ""]; return '<span class="pill ' + s[1] + '">' + esc(s[0]) + "</span>"; } },
