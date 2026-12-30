@@ -6,9 +6,13 @@ options_live.py is not modified; this file only swaps those parts, then runs it.
 """
 from dataclasses import replace
 
+import compound
 import options_live as bot
 
 OVERRIDES = {"low_box_zone": 0.2, "test_exits": "", "variants": ""}
+
+
+compound.install("B")                  # before StoreB: the balance view has no _b copy
 
 
 class StoreB(bot.Store):
