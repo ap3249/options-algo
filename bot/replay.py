@@ -276,7 +276,8 @@ def run_day(day: str, path: str, strategy_b: bool, out_dir: str, skip: tuple = (
     if strategy_b:
         import options_live_b as b
         cfg = replace(cfg, **b.OVERRIDES)
-    cfg = replace(cfg, variants="", test_exits="")
+    # variants stay on as in the live run: their shadow trades add prices to the same premium candles
+    cfg = replace(cfg, test_exits="")
     cfg, opts, applied = m.apply_settings(cfg, opts, changes)          # --set wins over everything
     if set(changes) - set(applied):
         sys.exit(f"Unknown or invalid --set: {', '.join(sorted(set(changes) - set(applied)))}")
@@ -323,6 +324,7 @@ def run_day(day: str, path: str, strategy_b: bool, out_dir: str, skip: tuple = (
         while True:
             now = clock.now()
             engine.on_poll(now)
+            engine.poll_variants(now)                  # same order as the live loop
             if now >= next_scan:
                 next_scan += m.BAR
                 engine.on_bar_close(now)
