@@ -4,6 +4,7 @@
     python replay.py                  every recorded day that has index candles below
     python replay.py 2026-12-28       one day
     python replay.py --b              strategy B
+    python replay.py --sideways       with the sideways breakout rule (not for --sweep)
     python replay.py --sweep          many target / stop / zone choices, best first
     python replay.py --set tp_pct=3 --set sl_pct=3
                                       try other numbers: any field of Config or LiveOpts
@@ -391,12 +392,16 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("days", nargs="*", help="YYYY-MM-DD")
     ap.add_argument("--b", action="store_true", help="strategy B")
+    ap.add_argument("--sideways", action="store_true", help="add the sideways breakout rule, as the live bot runs")
     ap.add_argument("--depth", action="store_true", help="also fill the trades from the 5 level order book")
     ap.add_argument("--sweep", action="store_true", help="compare target / stop / zone choices")
     ap.add_argument("--set", action="append", default=[], metavar="NAME=VALUE")
     ap.add_argument("--skip", action="append", default=[], metavar="HH:MM=STRIKE")
     ap.add_argument("--dir", default=os.environ.get("TICKS_DIR") or os.path.expanduser("~/ticks"))
     a = ap.parse_args()
+    if a.sideways:
+        import sideways
+        sideways.install()                 # as options_live_a.py and options_live_b.py do
     found = {os.path.basename(p)[6:16]: p for p in glob.glob(os.path.join(a.dir, "ticks_*.csv.gz"))}
     days = a.days or sorted(d for d in found if early_candles(d, a.dir))
     if a.sweep:
