@@ -6,6 +6,7 @@
 |---|---|
 | 2026-12-25 | Tick recording started (GitHub Actions) |
 | 2026-12-29 | Order book (5 levels) recorded; Strategy B changed to a 20% buy zone |
+| 2026-12-31 | 11:00 | 2f52876 | Lab: --mix runs all settings together and shows odds per value (live bot unchanged) |
 | 2026-12-31 | 10:50 | d8c9322 | Lab: --range tries box range and length mixes (live bot unchanged) |
 | 2026-12-30 | Compounding balance for A and B (used from 31 Dec) |
 | 2026-12-30 | Moved to AWS (Mumbai, t3.small, options-bot); first run there 31 Dec; cron-job.org jobs disabled |
