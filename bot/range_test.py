@@ -4,6 +4,7 @@
     python range_test.py                  every recorded day
     python range_test.py 2026-12-31       one day, with the trades of the best mix
     python range_test.py --breakout       buy when the index breaks out of its recent range instead
+    python range_test.py --candidate      only the one fixed breakout rule that is being checked on new days
 
 Sideways: over the last hour the index moved less than half of its own high-low range.
 Buy CE near the bottom of that range (PE near the top), at the money, once the premium has lifted from
@@ -23,6 +24,8 @@ import options_live as m
 
 CAPITAL, RISK = 100000, 0.0275
 GRID = {"tp": (4, 6, 10), "sl": (4, 6, 10), "lift": (2, 4), "hold": (3, 10), "edge": (0.2, 0.3)}
+# the sideways rule under watch, fixed on 31 Dec 2026: do not change it while it is being checked
+CANDIDATE = {"tp": 6, "sl": 6, "lift": 2, "hold": 10, "edge": 5}
 START, LAST_ENTRY, SQUAREOFF = 10 * 3600 + 15 * 60, 14 * 3600 + 30 * 60, 15 * 3600 + 15 * 60
 
 
@@ -139,13 +142,15 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("days", nargs="*")
     ap.add_argument("--breakout", action="store_true", help="buy when the index breaks out, instead of at the range ends")
+    ap.add_argument("--candidate", action="store_true", help="only the fixed breakout rule under watch")
     ap.add_argument("--dir", default=os.environ.get("TICKS_DIR") or os.path.expanduser("~/ticks"))
     a = ap.parse_args()
+    a.breakout = a.breakout or a.candidate
     found = {os.path.basename(p)[6:16]: p for p in glob.glob(os.path.join(a.dir, "ticks_*.csv.gz"))}
     # for --breakout, "edge" is the number of minutes whose high or low has to be broken
     grid = {**GRID, "edge": (5, 15, 30)} if a.breakout else GRID
     make = breakouts if a.breakout else signals
-    mixes = [dict(zip(grid, v)) for v in itertools.product(*grid.values())]
+    mixes = [CANDIDATE] if a.candidate else [dict(zip(grid, v)) for v in itertools.product(*grid.values())]
     results, days = [[] for _ in mixes], []
     for day in a.days or sorted(found):
         date = datetime.strptime(day, "%Y-%m-%d").date()
