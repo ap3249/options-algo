@@ -1,5 +1,5 @@
 #!/bin/bash
-# Run one job on the server with the latest code: run.sh a | b | ticks
+# Run one job on the server with the latest code: run.sh a | b | c | ticks
 job="$1"
 REPO="${REPO_DIR:-$HOME/options-algo}"
 LOGS="$HOME/logs"
@@ -22,7 +22,7 @@ export PYTHONUNBUFFERED=1
 py="$REPO/.venv/bin/python"
 
 case "$job" in
-    a|b)
+    a|b|c)
         cd "$REPO/bot" && timeout 7h "$py" "options_live_$job.py" ;;
     ticks)
         work="$TICKS/raw/$(date +%F_%H%M)"
@@ -32,6 +32,6 @@ case "$job" in
         # the raw files are removed only after they are safely packed
         bash "$REPO/bot/sync_ticks.sh" --local "$work" && cd "$TICKS" && rm -rf "$work" ;;
     *)
-        echo "usage: run.sh a|b|ticks"; exit 2 ;;
+        echo "usage: run.sh a|b|c|ticks"; exit 2 ;;
 esac
 echo "$(date '+%F %T') end $job (exit $?)"

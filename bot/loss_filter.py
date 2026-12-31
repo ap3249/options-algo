@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Can losing trades be avoided by looking at the market at the moment of entry?
 
-    python loss_filter.py                 every recorded day, rules as strategy A runs live (with sideways)
+    python loss_filter.py                 every recorded day, box_low plus the sideways rule
     python loss_filter.py --b             strategy B
 
 1. Replays each day and notes, for every trade, what the market looked like when it was bought.

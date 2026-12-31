@@ -11,6 +11,7 @@ if [ "$1" = "--start" ]; then
     crontab - <<CRON
 35 9 * * 1-4 bash $REPO/aws/run.sh a
 35 9 * * 1-4 bash $REPO/aws/run.sh b
+35 9 * * 1-4 bash $REPO/aws/run.sh c
 50 9 * * 1-5 bash $REPO/aws/run.sh ticks
 CRON
     echo "Schedule installed (IST):"; crontab -l

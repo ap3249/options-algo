@@ -8,7 +8,6 @@ from dataclasses import replace
 
 import compound
 import options_live as bot
-import sideways
 
 OVERRIDES = {"low_box_zone": 0.2, "test_exits": "", "variants": ""}
 
@@ -38,5 +37,4 @@ bot.apply_settings = apply_settings_b
 
 if __name__ == "__main__":
     print(f"STRATEGY B: buy zone {OVERRIDES['low_box_zone']:g} of the box, *_b tables", flush=True)
-    sideways.install()
     bot.main()

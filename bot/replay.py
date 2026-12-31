@@ -4,7 +4,8 @@
     python replay.py                  every recorded day that has index candles below
     python replay.py 2026-12-28       one day
     python replay.py --b              strategy B
-    python replay.py --sideways       with the sideways breakout rule (not for --sweep)
+    python replay.py --sideways       box_low plus the sideways breakout rule (not for --sweep)
+    python replay.py --only-sideways  strategy C: the sideways breakout rule alone
     python replay.py --sweep          many target / stop / zone choices, best first
     python replay.py --set tp_pct=3 --set sl_pct=3
                                       try other numbers: any field of Config or LiveOpts
@@ -263,6 +264,7 @@ class Replay:
 
 
 LOADED: dict = {}
+ONLY_SIDEWAYS = False
 SWEEP = {"tp_pct": (2, 3, 4, 5), "sl_pct": (2, 2.75, 3, 4), "low_box_zone": (0.2, 0.35)}
 
 
@@ -315,7 +317,7 @@ def run_day(day: str, path: str, strategy_b: bool, out_dir: str, skip: tuple = (
             if kind in ("trade", "limit", "error") or " trend at " in msg or "now watching" in msg:
                 print(f"  [{now or clock.now():%H:%M:%S}] {msg}", flush=True)
 
-    print(f"\n===== {day} {', '.join(symbols)} | strategy {'B' if strategy_b else 'A'} =====", flush=True)
+    print(f"\n===== {day} {', '.join(symbols)} | strategy {'C (sideways only)' if ONLY_SIDEWAYS else 'B' if strategy_b else 'A'} =====", flush=True)
     if path not in LOADED:                               # --sweep reads each file only once per process
         LOADED[path] = load(path, symbols)
     data, ins = LOADED[path]
@@ -392,7 +394,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("days", nargs="*", help="YYYY-MM-DD")
     ap.add_argument("--b", action="store_true", help="strategy B")
-    ap.add_argument("--sideways", action="store_true", help="add the sideways breakout rule, as the live bot runs")
+    ap.add_argument("--sideways", action="store_true", help="add the sideways breakout rule to box_low")
+    ap.add_argument("--only-sideways", action="store_true", help="strategy C: the sideways breakout rule alone")
     ap.add_argument("--depth", action="store_true", help="also fill the trades from the 5 level order book")
     ap.add_argument("--sweep", action="store_true", help="compare target / stop / zone choices")
     ap.add_argument("--set", action="append", default=[], metavar="NAME=VALUE")
@@ -401,7 +404,14 @@ def main():
     a = ap.parse_args()
     if a.sideways:
         import sideways
-        sideways.install()                 # as options_live_a.py and options_live_b.py do
+        sideways.install()
+    if a.only_sideways:
+        global ONLY_SIDEWAYS
+        ONLY_SIDEWAYS = True
+        saved = m.apply_settings, m.Store
+        import options_live_c
+        m.apply_settings, m.Store = saved
+        options_live_c.only_sideways()     # as options_live_c.py runs live
     found = {os.path.basename(p)[6:16]: p for p in glob.glob(os.path.join(a.dir, "ticks_*.csv.gz"))}
     days = a.days or sorted(d for d in found if early_candles(d, a.dir))
     if a.sweep:

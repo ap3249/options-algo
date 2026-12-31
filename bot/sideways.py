@@ -1,11 +1,11 @@
 """Second entry rule for the paper bot: buy a 5 minute index breakout. options_live.py is not modified.
 
-install() (used by options_live_a.py and options_live_b.py) keeps the box_low rule as it is and adds:
+install() adds it in front of the engine. options_live_c.py uses it alone (box_low switched off):
   - the index breaks the high of the last 5 minutes -> at-the-money CE, the low -> PE
   - the premium has lifted 2 to 6% from its low of the last 3 minutes
   - target 6%, stop 6%, sold after 10 minutes at the latest, 3 minute pause afterwards
   - quantity: a stop loses about 2.75% of the capital
-Its trades are saved with the normal ones; their exit reason starts with SIDEWAYS_.
+The exit reason of its trades starts with SIDEWAYS_.
 Tested on 28-31 Dec 2026 only (range_test.py --candidate), so it is an experiment.
 """
 from collections import deque
