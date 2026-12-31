@@ -5,6 +5,7 @@
     python lab.py "tp_pct=3,sl_pct=3" "b,tp_pct=4"  try these only ("b" = start from strategy B)
     python lab.py --days 2026-12-30                 only some days
     python lab.py --grid                            every target / stop / zone mix, shows the best 15
+    python lab.py --range                           every box range / length mix, shows the best 15
 
 A day already tested with the same numbers is not run again (saved in ~/ticks/lab_cache.json until the
 bot's code or the tick file changes).
@@ -34,6 +35,17 @@ def grid() -> list:
     """Every mix of GRID, on top of strategy B (no shadow trades, so only these numbers differ)."""
     return [f"target {tp:g} stop {sl:g} zone {zone:g}: b, tp_pct={tp}, sl_pct={sl}, low_box_zone={zone}"
             for tp, sl, zone in itertools.product(*GRID.values())]
+
+
+RANGE_GRID = {"low_box_min_range_pct": (1.5, 2, 3, 4), "low_box_max_range_pct": (6, 8, 10, 12, 15),
+              "low_box_bars": (4, 6, 8)}
+
+
+def range_grid() -> list:
+    """Every mix of box size and box length, on top of strategy B (3-15% over 6 candles is what runs live)."""
+    return [f"range {lo:g}-{hi:g}% of {bars} candles: b, low_box_min_range_pct={lo}, "
+            f"low_box_max_range_pct={hi}, low_box_bars={bars}"
+            for lo, hi, bars in itertools.product(*RANGE_GRID.values())]
 
 
 def parse(text: str):
@@ -104,10 +116,11 @@ def main():
     ap.add_argument("strategies", nargs="*")
     ap.add_argument("--days", nargs="+")
     ap.add_argument("--grid", action="store_true", help="every target / stop / zone mix")
+    ap.add_argument("--range", action="store_true", help="every box range / length mix, shows the best 15")
     ap.add_argument("--dir", default=os.environ.get("TICKS_DIR") or os.path.expanduser("~/ticks"))
     a = ap.parse_args()
 
-    lines = grid() if a.grid else a.strategies
+    lines = grid() if a.grid else range_grid() if a.range else a.strategies
     if not lines:
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "strategies.txt")) as f:
             lines = [x.strip() for x in f if x.strip() and not x.startswith("#")]
@@ -135,7 +148,7 @@ def main():
     print("\nProfit and loss after charges, in % of the capital of one day\n")
     print(f"{'strategy':<{width}}" + "".join(f"{d[5:]:>9}" for d in days)
           + f"{'total':>9}{'worst':>8}{'trades':>8}{'won':>6}")
-    for total, name, per_day, trades in table[:15] if a.grid else table:
+    for total, name, per_day, trades in table[:15] if a.grid or a.range else table:
         won = f"{sum(p > 0 for p in trades) / len(trades) * 100:.0f}%" if trades else "-"
         print(f"{name:<{width}}" + "".join(f"{p / capital * 100:>+9.2f}" for p in per_day)
               + f"{total / capital * 100:>+9.2f}{min(per_day) / capital * 100:>+8.2f}{len(trades):>8}{won:>6}")
