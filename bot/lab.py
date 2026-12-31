@@ -6,6 +6,7 @@
     python lab.py --days 2026-12-30                 only some days
     python lab.py --grid                            every target / stop / zone mix, shows the best 15
     python lab.py --range                           every box range / length mix, shows the best 15
+    python lab.py --mix                             all of the above mixed (720), best 15 and odds per value
 
 A day already tested with the same numbers is not run again (saved in ~/ticks/lab_cache.json until the
 bot's code or the tick file changes).
@@ -46,6 +47,34 @@ def range_grid() -> list:
     return [f"range {lo:g}-{hi:g}% of {bars} candles: b, low_box_min_range_pct={lo}, "
             f"low_box_max_range_pct={hi}, low_box_bars={bars}"
             for lo, hi, bars in itertools.product(*RANGE_GRID.values())]
+
+
+MIX_GRID = {"tp_pct": (1.5, 2, 2.5, 3, 4), "sl_pct": (2, 2.5, 3, 4), "low_box_zone": (0.15, 0.25, 0.35),
+            "low_box_max_range_pct": (12, 15, 20, 30), "low_box_bars": (4, 6, 8)}
+
+
+def mix_grid() -> list:
+    """Target, stop, zone, box range and box length all mixed, on top of strategy B."""
+    return [f"tp {tp:g} sl {sl:g} zone {zone:g} range {hi:g} candles {bars}: b, tp_pct={tp}, sl_pct={sl}, "
+            f"low_box_zone={zone}, low_box_max_range_pct={hi}, low_box_bars={bars}"
+            for tp, sl, zone, hi, bars in itertools.product(*MIX_GRID.values())]
+
+
+def odds(strategies: list, table_rows: list) -> None:
+    """For each value of each setting: how often the mixes that use it made money."""
+    keys = [k for k in strategies[0][2] if len({c.get(k) for _, _, c in strategies}) > 1]
+    print("\nHow often each value made money (over all mixes that use it)\n")
+    print(f"{'setting':<30}{'mixes':>6}{'in profit':>11}{'no losing day':>15}{'avg total':>11}{'trades won':>12}")
+    for k in keys:
+        for value in sorted({c[k] for _, _, c in strategies}, key=float):
+            rows = [r for (_, _, c), r in zip(strategies, table_rows) if c[k] == value]
+            trades = [p for _, _, p in rows]
+            all_trades = [p for t in trades for p in t]
+            won = f"{sum(p > 0 for p in all_trades) / len(all_trades) * 100:.0f}%" if all_trades else "-"
+            profit = sum(total > 0 for total, _, _ in rows) / len(rows) * 100
+            safe = sum(total > 0 and min(days) >= 0 for total, days, _ in rows) / len(rows) * 100
+            avg = sum(total for total, _, _ in rows) / len(rows)
+            print(f"{k + ' = ' + value:<30}{len(rows):>6}{profit:>10.0f}%{safe:>14.0f}%{avg:>+11.2f}{won:>12}")
 
 
 def parse(text: str):
@@ -117,10 +146,11 @@ def main():
     ap.add_argument("--days", nargs="+")
     ap.add_argument("--grid", action="store_true", help="every target / stop / zone mix")
     ap.add_argument("--range", action="store_true", help="every box range / length mix, shows the best 15")
+    ap.add_argument("--mix", action="store_true", help="all settings mixed, with odds per value (slow)")
     ap.add_argument("--dir", default=os.environ.get("TICKS_DIR") or os.path.expanduser("~/ticks"))
     a = ap.parse_args()
 
-    lines = grid() if a.grid else range_grid() if a.range else a.strategies
+    lines = grid() if a.grid else range_grid() if a.range else mix_grid() if a.mix else a.strategies
     if not lines:
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "strategies.txt")) as f:
             lines = [x.strip() for x in f if x.strip() and not x.startswith("#")]
@@ -137,21 +167,24 @@ def main():
     results = run_all(jobs, os.path.join(a.dir, "lab_cache.json"))
 
     capital = replay.SETTINGS["capital"]
-    table = []
+    table, rows = [], []
     for i, (name, _, _) in enumerate(strategies):
         per_day = results[i * len(days):(i + 1) * len(days)]
         trades = [p for day in per_day for p in day]
         table.append((sum(trades), name, [sum(d) for d in per_day], trades))
+        rows.append((sum(trades) / capital * 100, [sum(d) for d in per_day], trades))
     table.sort(key=lambda r: r[0], reverse=True)
 
     width = max(len(r[1]) for r in table)
     print("\nProfit and loss after charges, in % of the capital of one day\n")
     print(f"{'strategy':<{width}}" + "".join(f"{d[5:]:>9}" for d in days)
           + f"{'total':>9}{'worst':>8}{'trades':>8}{'won':>6}")
-    for total, name, per_day, trades in table[:15] if a.grid or a.range else table:
+    for total, name, per_day, trades in table[:15] if a.grid or a.range or a.mix else table:
         won = f"{sum(p > 0 for p in trades) / len(trades) * 100:.0f}%" if trades else "-"
         print(f"{name:<{width}}" + "".join(f"{p / capital * 100:>+9.2f}" for p in per_day)
               + f"{total / capital * 100:>+9.2f}{min(per_day) / capital * 100:>+8.2f}{len(trades):>8}{won:>6}")
+    if a.grid or a.range or a.mix:
+        odds(strategies, rows)
     if len(days) < 10:
         print(f"\nOnly {len(days)} day(s): the top row can easily be luck.")
 
