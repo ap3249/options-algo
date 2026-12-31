@@ -6,6 +6,7 @@
 |---|---|
 | 2026-12-25 | Tick recording started (GitHub Actions) |
 | 2026-12-29 | Order book (5 levels) recorded; Strategy B changed to a 20% buy zone |
+| 2026-12-31 | 17:55 | a507e54 | Sideways candidate fixed: breakout, target 6 / stop 6 / 5 minutes (test only) |
 | 2026-12-31 | 17:45 | f8775ba | range_test.py --breakout (experiment only) |
 | 2026-12-31 | 17:35 | a954971 | range_test.py: experimental sideways strategy on recorded ticks (live bot unchanged) |
 | 2026-12-31 | 16:25 | f8bac70 | tick_speed.py: compare tick arrival gaps between days |
