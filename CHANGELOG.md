@@ -6,6 +6,7 @@
 |---|---|
 | 2026-12-25 | Tick recording started (GitHub Actions) |
 | 2026-12-29 | Order book (5 levels) recorded; Strategy B changed to a 20% buy zone |
+| 2026-12-31 | 20:25 | a2fcf15 | loss_filter.py: study entry conditions of winning and losing trades (analysis only) |
 | 2026-12-31 | 18:10 | 933226b | Live paper A and B: sideways breakout rule added (bot/sideways.py), first run Mon 4 Jan |
 | 2026-12-31 | 17:55 | a507e54 | Sideways candidate fixed: breakout, target 6 / stop 6 / 5 minutes (test only) |
 | 2026-12-31 | 17:45 | f8775ba | range_test.py --breakout (experiment only) |
