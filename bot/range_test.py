@@ -3,6 +3,7 @@
 
     python range_test.py                  every recorded day
     python range_test.py 2026-12-31       one day, with the trades of the best mix
+    python range_test.py --breakout       buy when the index breaks out of its recent range instead
 
 Sideways: over the last hour the index moved less than half of its own high-low range.
 Buy CE near the bottom of that range (PE near the top), at the money, once the premium has lifted from
@@ -56,6 +57,28 @@ def signals(data: dict, symbol: str, edge: float) -> list:
             out.append((second, "CE", px))
         elif pos >= 1 - edge:
             out.append((second, "PE", px))
+    return out
+
+
+def breakouts(data: dict, symbol: str, minutes: int) -> list:
+    """(second, side, index price) whenever the index leaves the range of the last few minutes."""
+    times, ltp = data[replay.SPOT[symbol]][0], data[replay.SPOT[symbol]][1]
+    window, out, i, px = deque(), [], 0, None
+    for second in range(START - minutes * 60, LAST_ENTRY):
+        while i < len(times) and times[i] <= second:
+            px = ltp[i]
+            i += 1
+        if px is None:
+            continue
+        while window and window[0][0] <= second - minutes * 60:
+            window.popleft()
+        if second >= START and window:
+            values = [p for _, p in window]
+            if px > max(values):
+                out.append((second, "CE", px))
+            elif px < min(values):
+                out.append((second, "PE", px))
+        window.append((second, px))
     return out
 
 
@@ -115,10 +138,14 @@ def run(data: dict, ins: dict, symbol: str, day, sig: list, tp: float, sl: float
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("days", nargs="*")
+    ap.add_argument("--breakout", action="store_true", help="buy when the index breaks out, instead of at the range ends")
     ap.add_argument("--dir", default=os.environ.get("TICKS_DIR") or os.path.expanduser("~/ticks"))
     a = ap.parse_args()
     found = {os.path.basename(p)[6:16]: p for p in glob.glob(os.path.join(a.dir, "ticks_*.csv.gz"))}
-    mixes = [dict(zip(GRID, v)) for v in itertools.product(*GRID.values())]
+    # for --breakout, "edge" is the number of minutes whose high or low has to be broken
+    grid = {**GRID, "edge": (5, 15, 30)} if a.breakout else GRID
+    make = breakouts if a.breakout else signals
+    mixes = [dict(zip(grid, v)) for v in itertools.product(*grid.values())]
     results, days = [[] for _ in mixes], []
     for day in a.days or sorted(found):
         date = datetime.strptime(day, "%Y-%m-%d").date()
@@ -128,7 +155,7 @@ def main():
         print(f"reading {day}...", flush=True)
         data, ins = replay.load(found[day], symbols)
         days.append(day)
-        by_edge = {e: signals(data, symbols[0], e) for e in GRID["edge"]}
+        by_edge = {e: make(data, symbols[0], e) for e in grid["edge"]}
         for n, x in enumerate(mixes):
             results[n].append(run(data, ins, symbols[0], date, by_edge[x["edge"]],
                                   x["tp"], x["sl"], x["lift"], x["hold"]))
@@ -136,7 +163,7 @@ def main():
         raise SystemExit(f"No usable tick files in {a.dir}")
     order = sorted(range(len(mixes)), key=lambda n: sum(t["net"] for d in results[n] for t in d), reverse=True)
     print("\nProfit and loss after charges, in % of the capital of one day\n")
-    print(f"{'target stop lift hold edge':<28}" + "".join(f"{d[5:]:>9}" for d in days) + f"{'total':>9}{'trades':>8}{'won':>6}")
+    print(f"{'target stop lift hold ' + ('mins' if a.breakout else 'edge'):<28}" + "".join(f"{d[5:]:>9}" for d in days) + f"{'total':>9}{'trades':>8}{'won':>6}")
     for n in order[:12]:
         x, trades = mixes[n], [t for d in results[n] for t in d]
         won = f"{sum(t['net'] > 0 for t in trades) / len(trades) * 100:.0f}%" if trades else "-"
@@ -144,7 +171,8 @@ def main():
               + "".join(f"{sum(t['net'] for t in d) / CAPITAL * 100:>+9.2f}" for d in results[n])
               + f"{sum(t['net'] for t in trades) / CAPITAL * 100:>+9.2f}{len(trades):>8}{won:>6}")
     good = sum(sum(t["net"] for d in r for t in d) > 0 for r in results)
-    print(f"\n{good} of {len(mixes)} mixes made money.")
+    every = sum(all(sum(t["net"] for t in d) > 0 for d in r) for r in results)
+    print(f"\n{good} of {len(mixes)} mixes made money. {every} made money on every day.")
     print("\nTrades of the best mix on the last day:")
     for t in results[order[0]][-1]:
         print(f"  {hhmm(t['at'])} {t['side']} {t['strike']:g} qty {t['qty']} buy {t['buy']:g} -> "
